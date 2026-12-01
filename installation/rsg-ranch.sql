@@ -1,3 +1,6 @@
+-- For manual installs only: import this file if you set Config.AutoDatabase = false.
+-- The resource does not read it. Keep it the same as server/database.lua.
+
 -- ----------------------------------------------------------------------------
 -- Upgrading from an older install that still has `rsg_ranch_haybales`?
 -- Hay bales were renamed to feed troughs. Run this ONCE to migrate existing

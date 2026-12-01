@@ -1,6 +1,6 @@
 # rsg-ranch — Developer Docs
 
-> Version **3.7.1**
+> Version **3.7.2**
 
 ## Dependencies
 `rsg-core`, `rsg-inventory`, `rsg-target`, `rsg-wellpump`, `rsg-society`, `oxmysql`. **No ox_lib, rsg-multijob, rsg-bossmenu or rsg-gangmenu** (removed in 3.2.0; multijob is built into rsg-core).
@@ -53,7 +53,7 @@ Generated from the source of **rsg-ranch 3.3.0**. Names, arguments and defaults 
 Tables: `rsg_ranch_animals`, `rsg_ranch_feedtroughs`, `rsg_ranch_storages`, `rsg_ranch_owners`, `rsg_ranch_watertroughs`, `rsg_ranch_orders`, `rsg_ranch_chickencoops`, `rsg_ranch_settings`, `rsg_ranch_custom`.
 
 Tables are created automatically on start while `Config.AutoDatabase = true` (default). Nothing is ever dropped or overwritten.
-For a manual install set `Config.AutoDatabase = false` and import `installation/rsg-ranch.sql` once.
+For a manual install set `Config.AutoDatabase = false` and import `installation/rsg-ranch.sql` once. Automatic setup uses the definitions in `server/database.lua` and does not read the `.sql` file; `installation/rsg-ranch.sql` is for manual installs only. When changing the schema, update both.
 
 ```lua
 -- shared/config.lua

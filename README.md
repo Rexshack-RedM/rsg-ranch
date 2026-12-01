@@ -1,6 +1,6 @@
 # rsg-ranch
 
-**Version 3.7.1**
+**Version 3.7.2**
 
 A complete livestock ranching system for **RedM** servers running the **RSG Framework**. Buy a ranch, hire staff, raise cattle, pigs, sheep and chickens, keep them fed and watered, breed them, collect their produce, and sell or slaughter them for profit, all managed from an in-game ranch menu.
 

@@ -3,7 +3,7 @@ rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aw
 game 'rdr3'
 
 description 'rsg-ranch'
-version '3.7.1'
+version '3.7.2'
 
 shared_scripts {
     '@rsg-core/shared/locale.lua',
@@ -20,6 +20,7 @@ client_scripts {
 
 server_scripts {
     '@oxmysql/lib/MySQL.lua',
+    'server/database.lua',
     'server/server.lua',
     'server/modules/orders.lua',
     'server/modules/admin.lua',
