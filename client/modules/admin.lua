@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 ---------------------------------------------
@@ -9,7 +13,7 @@ local RSGCore = exports['rsg-core']:GetCoreObject()
 local adminOpen = false
 local function CloseAdmin()
     adminOpen = false
-    SetNuiFocus(false, false)
+    SetRanchNuiFocus(false)
     SendNUIMessage({ action = 'admin:close' })
 end
 
@@ -22,7 +26,7 @@ RegisterNetEvent('rsg-ranch:client:openAdmin', function()
     local overview = RSGCore.Functions.AwaitCallback('rsg-ranch:admin:getOverview', nil)
     if not overview then return end
     adminOpen = true
-    SetNuiFocus(true, true)
+    SetRanchNuiFocus(true)
     SendNUIMessage({ action = 'admin:open', locales = GetUiLocales(), data = overview })
 end)
 
@@ -72,6 +76,6 @@ end)
 
 AddEventHandler('onResourceStop', function(resourceName)
     if GetCurrentResourceName() == resourceName and adminOpen then
-        SetNuiFocus(false, false)
+        SetRanchNuiFocus(false)
     end
 end)

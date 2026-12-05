@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 ---------------------------------------------
@@ -150,7 +154,7 @@ end
 local function CloseUI()
     uiOpen = false
     currentRanchId = nil
-    SetNuiFocus(false, false)
+    SetRanchNuiFocus(false)
     SendNUIMessage({ action = 'close' })
 end
 
@@ -161,15 +165,18 @@ function OpenRanchUI(ranchid)
     if uiOpen then return end
     uiOpen = true
     currentRanchId = ranchid
-    SetNuiFocus(true, true)
-    SendNUIMessage({ action = 'open', mode = 'manage', locales = GetUiLocales(), data = BuildRanchPayload(ranchid) })
+    -- fetch first: don't lock the player's controls while waiting on the server
+    local payload = BuildRanchPayload(ranchid)
+    if not uiOpen then return end
+    SetRanchNuiFocus(true)
+    SendNUIMessage({ action = 'open', mode = 'manage', locales = GetUiLocales(), data = payload })
 end
 
 function OpenRanchPurchaseUI(ranchid)
     local ranch = GetRanchData(ranchid)
     if not ranch or uiOpen then return end
     uiOpen = true
-    SetNuiFocus(true, true)
+    SetRanchNuiFocus(true)
     SendNUIMessage({
         action = 'open',
         mode = 'purchase',
@@ -287,6 +294,6 @@ end)
 
 AddEventHandler('onResourceStop', function(resourceName)
     if GetCurrentResourceName() == resourceName and uiOpen then
-        SetNuiFocus(false, false)
+        SetRanchNuiFocus(false)
     end
 end)

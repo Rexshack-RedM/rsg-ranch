@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 ---------------------------------------------
@@ -36,6 +40,9 @@ local function SpawnFeedTrough(data)
         return
     end
 
+    -- another spawn for the same prop may have finished while the model loaded
+    if feedTroughCache[key] then return end
+
     local entity = CreateObject(model, data.pos_x, data.pos_y, data.pos_z, false, false, false)
     if not DoesEntityExist(entity) then
         return
@@ -47,10 +54,9 @@ local function SpawnFeedTrough(data)
     -- corrects for the model's default pivot facing, if needed.
     local finalHeading = ((data.pos_w or 0.0) + (Config.FeedTroughHeadingOffset or 0.0)) % 360.0
     SetEntityHeading(entity, finalHeading)
-    Wait(0)
-    if DoesEntityExist(entity) then
-        SetEntityHeading(entity, finalHeading)
-    end
+    SetTimeout(0, function() -- no yield here, so the cache entry below is set at once
+        if DoesEntityExist(entity) then SetEntityHeading(entity, finalHeading) end
+    end)
 
     FreezeEntityPosition(entity, true)
     SetEntityInvincible(entity, true)

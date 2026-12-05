@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 ---------------------------------------------
 -- Server-side exports for rsg-ranch
 ---------------------------------------------
@@ -234,36 +238,10 @@ end)
 ---------------------------------------------
 exports('getStaffCount', function(ranchid)
     if not ranchid then return 0 end
-    
-    local RSGCore = exports['rsg-core']:GetCoreObject()
-    local staffCount = 0
-    local online = {}
-
-    -- Online players are authoritative (their DB row may not be saved yet)...
-    for _, playerId in ipairs(RSGCore.Functions.GetPlayers()) do
-        local Player = RSGCore.Functions.GetPlayer(playerId)
-        if Player and Player.PlayerData.job then
-            online[Player.PlayerData.citizenid] = true
-            if Player.PlayerData.job.name == ranchid then
-                staffCount = staffCount + 1
-            end
-        end
-    end
-
-    -- ...plus everyone offline who still holds the job. Counting online staff
-    -- only let a ranch go over MaxEmployeesPerRanch whenever staff were offline.
-    local rows = MySQL.query.await('SELECT citizenid FROM players WHERE JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', { ranchid }) or {}
-    for _, row in ipairs(rows) do
-        if not online[row.citizenid] then
-            staffCount = staffCount + 1
-        end
-    end
-    
-    if Config.Debug then
-        print('^2[RSG-RANCH EXPORT]^7 Staff count for ' .. ranchid .. ': ' .. staffCount)
-    end
-    
-    return staffCount
+    -- includes offline staff and anyone holding the job while on another one
+    local count = 0
+    for _ in pairs(RanchStaff.All(ranchid)) do count = count + 1 end
+    return count
 end)
 
 ---------------------------------------------

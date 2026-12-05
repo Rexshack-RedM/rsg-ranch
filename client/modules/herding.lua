@@ -1,28 +1,31 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 local herdingActive = false
-local herdedAnimals = {}
-local herdingTarget = nil
-local herdingThreadId = nil -- Changed from boolean to thread ID
-local herdingStartTime = nil
-local selectedAnimals = {} -- For individual animal selection
-local selectionMode = false -- Whether we're in selection mode
--- Blip tracking removed
+local herdedAnimals = {} -- [animalId] = { entity, lastTarget }
+local herdingGeneration = 0 -- bumped on every start/stop so an old control loop exits
+local selectedAnimals = {} -- [animalId] = animal data, for individual selection
 
----------------------------------------------
--- herding command/keybind
----------------------------------------------
-RegisterCommand('herd', function(source, args, rawCommand)
-    if not Config.HerdingEnabled then
-        RSGCore.Functions.Notify({ title = locale('cl_herding_title_1'), description = locale('cl_herding_description_2'), type = 'error' })
-        return
+local function CountKeys(tbl)
+    local count = 0
+    for _ in pairs(tbl) do count = count + 1 end
+    return count
+end
+
+-- same rules for the command, the keybind, the menu event and the ranch UI button
+local function CanHerd()
+    local function deny(title, description)
+        RSGCore.Functions.Notify({ title = locale(title), description = description, type = 'error' })
+        return false
     end
-    
+
+    if not Config.HerdingEnabled then return deny('cl_herding_title_1', locale('cl_herding_description_2')) end
+
     local PlayerData = RSGCore.Functions.GetPlayerData()
-    if not PlayerData or not PlayerData.job then
-        return
-    end
-    
-    -- Check if player works at a ranch
+    if not PlayerData or not PlayerData.job then return false end
+
     local isRancher = false
     for _, ranchData in pairs(Config.RanchLocations) do
         if PlayerData.job.name == ranchData.jobaccess then
@@ -30,27 +33,24 @@ RegisterCommand('herd', function(source, args, rawCommand)
             break
         end
     end
-    
-    if not isRancher then
-        RSGCore.Functions.Notify({ title = locale('cl_herding_title_3'), description = locale('cl_herding_description_4'), type = 'error' })
-        return
-    end
+    if not isRancher then return deny('cl_herding_title_3', locale('cl_herding_description_4')) end
 
     -- Trainees (grade 0) cannot herd - it becomes available once promoted to Ranch Hand
     if PlayerData.job.grade and PlayerData.job.grade.level < 1 then
-        RSGCore.Functions.Notify({ title = locale('cl_herding_title_5'), description = locale('cl_herding_description_6'), type = 'error' })
-        return
+        return deny('cl_herding_title_5', locale('cl_herding_description_6'))
     end
 
-    -- Check if player has required tool (if enabled)
-    if Config.RequireHerdingTool then
-        local hasItem = RSGCore.Functions.HasItem(Config.HerdingTool, 1)
-        if not hasItem then
-            RSGCore.Functions.Notify({ title = locale('cl_herding_title_7'), description = locale('cl_herding_description_8'):format(Config.HerdingTool), type = 'error' })
-            return
-        end
+    if Config.RequireHerdingTool and not RSGCore.Functions.HasItem(Config.HerdingTool, 1) then
+        return deny('cl_herding_title_7', locale('cl_herding_description_8'):format(Config.HerdingTool))
     end
-    
+
+    return true
+end
+
+---------------------------------------------
+-- herding command
+---------------------------------------------
+RegisterCommand('herd', function()
     TriggerEvent('rsg-ranch:client:openHerdingMenu')
 end, false)
 
@@ -58,15 +58,9 @@ end, false)
 -- herding menu
 ---------------------------------------------
 RegisterNetEvent('rsg-ranch:client:openHerdingMenu', function()
-    -- Debug: Check for nearby animals
-    if Config.Debug then
-        local nearbyAnimals = GetNearbyAnimals()
-        print('^3[HERDING DEBUG]^7 Found ' .. #nearbyAnimals .. ' nearby animals')
-        for i, animal in ipairs(nearbyAnimals) do
-            print('^3[HERDING DEBUG]^7 Animal ' .. i .. ': ID=' .. tostring(animal.id) .. ', Model=' .. tostring(animal.model) .. ', Distance=' .. tostring(math.floor(animal.distance * 10) / 10) .. 'm')
-        end
-    end
-    
+    -- an active session can always be stopped, even if the tool or job has since changed
+    if not herdingActive and not CanHerd() then return end
+
     if herdingActive then
         Menu.registerContext({
             id = 'herding_active_menu',
@@ -74,12 +68,12 @@ RegisterNetEvent('rsg-ranch:client:openHerdingMenu', function()
             options = {
                 {
                     title = locale('cl_herding_title_10'),
-                    description = locale('cl_herding_description_11'):format(#herdedAnimals),
+                    description = locale('cl_herding_description_11'):format(CountKeys(herdedAnimals)),
                     event = 'rsg-ranch:client:stopHerding'
                 },
                 {
                     title = locale('cl_herding_title_12'),
-                    description = locale('cl_herding_description_13'):format(#herdedAnimals),
+                    description = locale('cl_herding_description_13'):format(CountKeys(herdedAnimals)),
                     disabled = true
                 }
             }
@@ -179,10 +173,7 @@ RegisterNetEvent('rsg-ranch:client:showIndividualSelectionMenu', function()
     local options = {}
     
     -- Add header option showing current selection
-    local selectedCount = 0
-    for _ in pairs(selectedAnimals) do
-        selectedCount = selectedCount + 1
-    end
+    local selectedCount = CountKeys(selectedAnimals)
     
     table.insert(options, {
         title = locale('cl_herding_title_28'):format(selectedCount),
@@ -216,7 +207,7 @@ RegisterNetEvent('rsg-ranch:client:showIndividualSelectionMenu', function()
         local distance = math.floor(animalData.distance * 10) / 10
         
         local statusIcon = isSelected and '✅' or '⬜'
-        local statusText = isSelected and '[SELECTED]' or '[NOT SELECTED]'
+        local statusText = isSelected and locale('cl_herding_selected') or locale('cl_herding_not_selected')
         
         -- Build description based on config
         local description = locale('cl_herding_description_35')
@@ -261,10 +252,7 @@ RegisterNetEvent('rsg-ranch:client:toggleAnimalSelection', function(data)
         })
     else
         -- Check if we've reached the maximum
-        local selectedCount = 0
-        for _ in pairs(selectedAnimals) do
-            selectedCount = selectedCount + 1
-        end
+        local selectedCount = CountKeys(selectedAnimals)
         
         if selectedCount >= Config.HerdingMaxAnimals then
             RSGCore.Functions.Notify({ 
@@ -293,10 +281,7 @@ end)
 -- clear animal selection
 ---------------------------------------------
 RegisterNetEvent('rsg-ranch:client:clearAnimalSelection', function()
-    local clearedCount = 0
-    for _ in pairs(selectedAnimals) do
-        clearedCount = clearedCount + 1
-    end
+    local clearedCount = CountKeys(selectedAnimals)
     
     selectedAnimals = {}
     
@@ -406,321 +391,153 @@ end)
 ---------------------------------------------
 RegisterNetEvent('rsg-ranch:client:stopHerding', function()
     if not herdingActive then return end
-    
+
     herdingActive = false
-    
-    -- Stop herding thread
-    if herdingThreadId then
-        herdingThreadId = nil
-    end
-    
-    -- Collect animal IDs and clear tasks
+    herdingGeneration = herdingGeneration + 1
+
     local animalIds = {}
     for animalId, animalInfo in pairs(herdedAnimals) do
-        table.insert(animalIds, animalId)
+        animalIds[#animalIds + 1] = animalId
         if DoesEntityExist(animalInfo.entity) then
             ClearPedTasks(animalInfo.entity)
             local pos = GetEntityCoords(animalInfo.entity)
-            local heading = GetEntityHeading(animalInfo.entity)
-            TriggerServerEvent('rsg-ranch:server:saveAnimalPosition', animalId, pos.x, pos.y, pos.z, heading)
+            TriggerServerEvent('rsg-ranch:server:saveAnimalPosition', animalId, pos.x, pos.y, pos.z, GetEntityHeading(animalInfo.entity))
         end
     end
-    
-    -- Disable transport mode
+
     if Config.TransportMode then
         TriggerEvent('rsg-ranch:client:setAnimalTransporting', animalIds, false)
-        if Config.Debug then
-            print('^2[HERDING DEBUG]^7 Disabled transport mode for ' .. #animalIds .. ' animals')
-        end
     end
-    
-    -- Blip removal no longer needed
-    
-    local animalCount = #herdedAnimals
+
     herdedAnimals = {}
-    herdingTarget = nil
-    herdingStartTime = nil
-    
-    -- Clear any pending selections
     selectedAnimals = {}
-    
-    RSGCore.Functions.Notify({ 
-        title = locale('cl_herding_title_63'), 
-        description = locale('cl_herding_description_64'):format(animalCount), 
-        type = 'success' 
+
+    RSGCore.Functions.Notify({
+        title = locale('cl_herding_title_63'),
+        description = locale('cl_herding_description_64'):format(#animalIds),
+        type = 'success'
     })
 end)
 
 ---------------------------------------------
 -- core herding functions
 ---------------------------------------------
+-- spawned animals of the player's own ranch within herding range, closest first
 function GetNearbyAnimals()
     local playerPos = GetEntityCoords(PlayerPedId())
+    local PlayerData = RSGCore.Functions.GetPlayerData()
+    local ranchid = PlayerData and PlayerData.job and PlayerData.job.name
     local nearbyAnimals = {}
-    
-    -- Try to get animal data cache, fall back to entity scanning if not available
-    local animalDataCache = nil
-    local success, result = pcall(function()
-        return exports['rsg-ranch']:GetAnimalDataCache()
-    end)
-    
-    if success and result then
-        animalDataCache = result
-    end
-    
-    -- Method 1: Use animal data cache (preferred)
-    if animalDataCache and type(animalDataCache) == 'table' then
-        if Config.Debug then
-            print('^3[HERDING DEBUG]^7 Using animal data cache method, found ' .. #animalDataCache .. ' animals in cache')
-        end
-        for i, animalData in ipairs(animalDataCache) do
-            if Config.Debug then
-                print('^3[HERDING DEBUG]^7 Checking animal ' .. i .. ': ID=' .. tostring(animalData.animalid or 'nil') .. ', Model=' .. tostring(animalData.model or 'nil'))
-            end
-            
-            if animalData and animalData.pos_x and animalData.pos_y and animalData.pos_z and animalData.animalid then
-                local animalPos = vector3(animalData.pos_x, animalData.pos_y, animalData.pos_z)
-                local distance = #(playerPos - animalPos)
-                
-                if Config.Debug then
-                    print('^3[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' DB position: ' .. tostring(animalPos) .. ', Distance: ' .. tostring(math.floor(distance * 10) / 10) .. 'm')
-                end
-                
+
+    for _, animalData in ipairs(GetAnimalDataCache()) do
+        if animalData.animalid and animalData.ranchid == ranchid then
+            local entity = GetAnimalEntityById(animalData.animalid)
+            if entity and DoesEntityExist(entity) then
+                local position = GetEntityCoords(entity)
+                local distance = #(playerPos - position)
                 if distance <= Config.HerdingDistance then
-                    if Config.Debug then
-                        print('^3[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' is within herding distance, checking for spawned entity')
-                    end
-                    
-                    -- Try to get the actual spawned entity
-                    local animalEntity = nil
-                    pcall(function()
-                        animalEntity = exports['rsg-ranch']:GetAnimalEntityById(animalData.animalid)
-                    end)
-                    
-                    if Config.Debug then
-                        print('^3[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' entity: ' .. tostring(animalEntity) .. ', exists: ' .. tostring(animalEntity and DoesEntityExist(animalEntity)))
-                    end
-                    
-                    if animalEntity and DoesEntityExist(animalEntity) then
-                        -- Update position to current entity position (more accurate)
-                        animalPos = GetEntityCoords(animalEntity)
-                        distance = #(playerPos - animalPos)
-                        
-                        if Config.Debug then
-                            print('^3[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' actual position: ' .. tostring(animalPos) .. ', Distance: ' .. tostring(math.floor(distance * 10) / 10) .. 'm')
-                        end
-                        
-                        if distance <= Config.HerdingDistance then
-                            table.insert(nearbyAnimals, {
-                                id = animalData.animalid,
-                                entity = animalEntity,
-                                model = animalData.model,
-                                position = animalPos,
-                                distance = distance
-                            })
-                            
-                            if Config.Debug then
-                                print('^2[HERDING DEBUG]^7 Added animal ' .. animalData.animalid .. ' to nearby list')
-                            end
-                        else
-                            if Config.Debug then
-                                print('^1[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' entity too far: ' .. tostring(math.floor(distance * 10) / 10) .. 'm')
-                            end
-                        end
-                    else
-                        if Config.Debug then
-                            print('^1[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' has no spawned entity or entity does not exist')
-                        end
-                    end
-                else
-                    if Config.Debug then
-                        print('^1[HERDING DEBUG]^7 Animal ' .. animalData.animalid .. ' DB position too far: ' .. tostring(math.floor(distance * 10) / 10) .. 'm (max: ' .. Config.HerdingDistance .. 'm)')
-                    end
-                end
-            else
-                if Config.Debug then
-                    print('^1[HERDING DEBUG]^7 Animal ' .. i .. ' has invalid data: pos_x=' .. tostring(animalData and animalData.pos_x) .. ', pos_y=' .. tostring(animalData and animalData.pos_y) .. ', pos_z=' .. tostring(animalData and animalData.pos_z) .. ', animalid=' .. tostring(animalData and animalData.animalid))
-                end
-            end
-        end
-    else
-        -- Method 2: Fallback to entity scanning
-        if Config.Debug then
-            print('^3[HERDING DEBUG]^7 Using fallback entity scanning method')
-        end
-        local nearbyEntities = GetGamePool('CPed')
-        
-        for _, entity in ipairs(nearbyEntities) do
-            if DoesEntityExist(entity) and entity ~= PlayerPedId() then
-                local entityModel = GetEntityModel(entity)
-                local modelName = nil
-                
-                -- Check if this is a ranch animal by model
-                if Config.AnimalProducts then
-                    for model, _ in pairs(Config.AnimalProducts) do
-                        if GetHashKey(model) == entityModel then
-                            modelName = model
-                            break
-                        end
-                    end
-                end
-                
-                -- Also check for models that might not be in products config
-                if not modelName then
-                    local commonModels = {
-                        [GetHashKey('a_c_cow')] = 'a_c_cow',
-                        [GetHashKey('a_c_bull_01')] = 'a_c_bull_01'
+                    nearbyAnimals[#nearbyAnimals + 1] = {
+                        id = animalData.animalid,
+                        entity = entity,
+                        model = animalData.model,
+                        distance = distance
                     }
-                    modelName = commonModels[entityModel]
-                end
-                
-                if modelName then
-                    local animalPos = GetEntityCoords(entity)
-                    local distance = #(playerPos - animalPos)
-                    
-                    if distance <= Config.HerdingDistance then
-                        -- Use entity handle as ID for fallback method
-                        table.insert(nearbyAnimals, {
-                            id = entity,
-                            entity = entity,
-                            model = modelName,
-                            position = animalPos,
-                            distance = distance
-                        })
-                    end
                 end
             end
         end
     end
-    
+
+    table.sort(nearbyAnimals, function(a, b) return a.distance < b.distance end)
     return nearbyAnimals
 end
 
--- Note: GetAnimalDisplayName is defined once, in client/modules/salepoint.lua,
--- and shared globally across client modules.
+local HerdTypeLocale = { distance = 'cl_herding_type_nearby', selected = 'cl_herding_type_selected', type = 'cl_herding_type_group' }
+
+local function UpdateHerdingMovement()
+    local ped = PlayerPedId()
+    local playerPos = GetEntityCoords(ped)
+    local playerMoving = GetEntitySpeed(ped) > 0.1
+
+    local index = 0
+    for animalId, info in pairs(herdedAnimals) do
+        if DoesEntityExist(info.entity) and not IsPedDeadOrDying(info.entity, true) then
+            index = index + 1
+            -- spread the animals around the player
+            local angle = math.rad(index * 60)
+            local followDistance = Config.HerdingFollowDistance + (index * 0.5)
+            local target = vector3(
+                playerPos.x + math.cos(angle) * followDistance,
+                playerPos.y + math.sin(angle) * followDistance,
+                playerPos.z
+            )
+
+            -- a ped only obeys tasks from the client that controls it
+            if not NetworkHasControlOfEntity(info.entity) then
+                NetworkRequestControlOfEntity(info.entity)
+            elseif playerMoving or #(GetEntityCoords(info.entity) - target) > followDistance * 2 then
+                -- only re-task when the target has really moved, re-tasking every tick stalls the ped
+                if not info.lastTarget or #(info.lastTarget - target) > 1.5 or GetEntitySpeed(info.entity) < 0.1 then
+                    info.lastTarget = target
+                    TaskGoToCoordAnyMeans(info.entity, target.x, target.y, target.z, Config.HerdingSpeed, 0, false, 786603, 0xbf800000)
+                end
+            end
+        else
+            herdedAnimals[animalId] = nil
+            if Config.TransportMode then
+                TriggerEvent('rsg-ranch:client:setAnimalTransporting', animalId, false)
+            end
+        end
+    end
+
+    if next(herdedAnimals) == nil then
+        TriggerEvent('rsg-ranch:client:stopHerding')
+        RSGCore.Functions.Notify({ title = locale('cl_herding_title_71'), description = locale('cl_herding_description_72'), type = 'inform' })
+    end
+end
 
 function StartHerding(animals, herdType)
     herdingActive = true
-    herdingStartTime = GetGameTimer()
+    herdingGeneration = herdingGeneration + 1
+    local generation = herdingGeneration
+    local endsAt = GetGameTimer() + (Config.HerdingTimeout * 1000)
     herdedAnimals = {}
-    
-    -- Convert animals to herded format
+
     local animalIds = {}
     for _, animalData in pairs(animals) do
-        herdedAnimals[animalData.id] = {
-            entity = animalData.entity,
-            model = animalData.model,
-            originalPos = animalData.position
-        }
-        table.insert(animalIds, animalData.id)
+        herdedAnimals[animalData.id] = { entity = animalData.entity }
+        animalIds[#animalIds + 1] = animalData.id
+        NetworkRequestControlOfEntity(animalData.entity)
     end
-    
-    -- Enable transport mode to prevent despawning
+
+    -- keep them spawned while herded, whatever the distance
     if Config.TransportMode then
         TriggerEvent('rsg-ranch:client:setAnimalTransporting', animalIds, true)
-        if Config.Debug then
-            print('^2[HERDING DEBUG]^7 Enabled transport mode for ' .. #animalIds .. ' animals')
-        end
     end
-    
-    local animalCount = #animals
-    local typeText
-    if herdType == 'distance' then
-        typeText = 'nearby'
-    elseif herdType == 'selected' then
-        typeText = 'selected'
-    else
-        typeText = 'selected type'
-    end
-    
-    RSGCore.Functions.Notify({ 
-        title = locale('cl_herding_title_65'), 
-        description = locale('cl_herding_description_66'):format(animalCount, typeText), 
+
+    RSGCore.Functions.Notify({
+        title = locale('cl_herding_title_65'),
+        description = locale('cl_herding_description_66'):format(#animalIds, locale(HerdTypeLocale[herdType])),
         type = 'success',
         duration = 5000
     })
-    
-    -- Start herding control thread
-    herdingThreadId = CreateThread(function()
-        local threadActive = true
-        while herdingActive and threadActive do
-            Wait(100)
-            
-            -- Check if we should still be running (thread wasn't cancelled)
-            if not herdingActive or not herdingThreadId then
-                threadActive = false
-                break
-            end
-            
-            -- Check timeout
-            if herdingStartTime and (GetGameTimer() - herdingStartTime) > (Config.HerdingTimeout * 1000) then
-                TriggerEvent('rsg-ranch:client:stopHerding')
-                RSGCore.Functions.Notify({ title = locale('cl_herding_title_67'), description = locale('cl_herding_description_68'), type = 'inform' })
-                break
-            end
-            
-            -- Update animal following
-            UpdateHerdingMovement()
-        end
-        
-        -- Thread cleanup
-        if Config.Debug then
-            print('^3[HERDING DEBUG]^7 Herding thread ended')
-        end
-    end)
-    
-    -- Show herding instructions
     RSGCore.Functions.Notify({
         title = locale('cl_herding_title_69'),
         description = locale('cl_herding_description_70'),
         type = 'inform',
         duration = 8000
     })
-end
 
-function UpdateHerdingMovement()
-    if not herdingActive or not PlayerPedId() then return end
-    
-    local playerPos = GetEntityCoords(PlayerPedId())
-    local playerSpeed = GetEntitySpeed(PlayerPedId())
-    
-    -- Update animal movement
-    local animalIndex = 0
-    for animalId, animalInfo in pairs(herdedAnimals) do
-        if DoesEntityExist(animalInfo.entity) and not IsPedDeadOrDying(animalInfo.entity, true) then
-            animalIndex = animalIndex + 1
-            
-            -- Only move animals if player is moving
-            if playerSpeed > 0.1 then
-                -- Calculate follow position (spread animals around player)
-                local angle = (animalIndex * 60) * (math.pi / 180) -- Convert to radians
-                local followDistance = Config.HerdingFollowDistance + (animalIndex * 0.5)
-                local followPos = vector3(
-                    playerPos.x + math.cos(angle) * followDistance,
-                    playerPos.y + math.sin(angle) * followDistance,
-                    playerPos.z
-                )
-                
-                -- Set animal to follow to position
-                ClearPedTasks(animalInfo.entity)
-                TaskGoToCoordAnyMeans(animalInfo.entity, followPos.x, followPos.y, followPos.z, Config.HerdingSpeed, 0, false, 786603, 0xbf800000)
+    CreateThread(function()
+        while herdingActive and generation == herdingGeneration do
+            if GetGameTimer() >= endsAt then
+                TriggerEvent('rsg-ranch:client:stopHerding')
+                RSGCore.Functions.Notify({ title = locale('cl_herding_title_67'), description = locale('cl_herding_description_68'), type = 'inform' })
+                break
             end
-        else
-            -- Remove dead or non-existent animals
-            herdedAnimals[animalId] = nil
+            UpdateHerdingMovement()
+            Wait(500)
         end
-    end
-    
-    -- Check if all animals are gone
-    local remainingAnimals = 0
-    for _ in pairs(herdedAnimals) do
-        remainingAnimals = remainingAnimals + 1
-    end
-    
-    if remainingAnimals == 0 then
-        TriggerEvent('rsg-ranch:client:stopHerding')
-        RSGCore.Functions.Notify({ title = locale('cl_herding_title_71'), description = locale('cl_herding_description_72'), type = 'inform' })
-    end
+    end)
 end
 
 ---------------------------------------------
@@ -739,10 +556,7 @@ end)
 RegisterCommand('herdselectstatus', function()
     if not Config.HerdingEnabled or not Config.IndividualSelectionEnabled then return end
     
-    local selectedCount = 0
-    for _ in pairs(selectedAnimals) do
-        selectedCount = selectedCount + 1
-    end
+    local selectedCount = CountKeys(selectedAnimals)
     
     if selectedCount == 0 then
         RSGCore.Functions.Notify({ title = locale('cl_herding_title_73'), description = locale('cl_herding_description_74'), type = 'inform' })
@@ -759,10 +573,7 @@ end, false)
 RegisterCommand('herdclear', function()
     if not Config.HerdingEnabled or not Config.IndividualSelectionEnabled then return end
     
-    local clearedCount = 0
-    for _ in pairs(selectedAnimals) do
-        clearedCount = clearedCount + 1
-    end
+    local clearedCount = CountKeys(selectedAnimals)
     
     if clearedCount > 0 then
         selectedAnimals = {}
@@ -776,10 +587,8 @@ RegisterCommand('herdclear', function()
     end
 end, false)
 
--- herdblipstatus command removed
-
--- /herd opens the herding menu. Optional rebindable key (rsg-core RegisterKey, rsg-core 3.5.0+): the key runs
--- /herd, so the job and ranch checks above still apply. Empty Config.HerdingKey = unbound until the player binds it.
+-- Optional rebindable key (rsg-core RegisterKey, rsg-core 3.5.0+): the key runs /herd, so the
+-- CanHerd checks still apply. Empty Config.HerdingKey = unbound until the player binds it.
 if Config.HerdingKey ~= nil then
     RSGCore.Functions.RegisterKey('rsgranch_herd', locale('cl_herding_key'), Config.HerdingKey, function()
         ExecuteCommand('herd')

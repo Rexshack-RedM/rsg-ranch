@@ -1,3 +1,9 @@
+/*
+ * Copyright (C) 2026 RexShackGaming
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+ */
+
 'use strict';
 // Ranch admin panel (/ranchadmin). Reuses helpers from app.js:
 // $, t, esc, post, money, duration, bar, toast, openModal, closeModal, confirmModal, ICONS, applyStaticText

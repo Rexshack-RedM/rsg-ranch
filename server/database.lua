@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 -- Table definitions and automatic database setup (Config.AutoDatabase).
 -- installation/rsg-ranch.sql holds the same schema for manual installs only: change both together.
 -- Never read the .sql file at runtime.
@@ -78,6 +82,7 @@ CREATE TABLE IF NOT EXISTS `rsg_ranch_owners` (
   `ranchid` varchar(50) NOT NULL,
   `citizenid` varchar(50) NOT NULL,
   `purchased_at` int(10) unsigned NOT NULL,
+  `price_paid` int(10) unsigned DEFAULT NULL,
   PRIMARY KEY (`ranchid`),
   KEY `idx_citizenid` (`citizenid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -187,6 +192,18 @@ function InstallDatabaseTables()
             failed = failed + 1
             print(('^1[RANCH DATABASE]^7 Failed to run a CREATE TABLE statement: %s'):format(tostring(err)))
         end
+    end
+
+    -- columns added after a table first shipped (never destructive)
+    local ok, err = pcall(function()
+        local has = MySQL.scalar.await("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rsg_ranch_owners' AND COLUMN_NAME = 'price_paid'")
+        if (tonumber(has) or 0) == 0 then
+            MySQL.query.await('ALTER TABLE `rsg_ranch_owners` ADD COLUMN `price_paid` int(10) unsigned DEFAULT NULL')
+        end
+    end)
+    if not ok then
+        failed = failed + 1
+        print(('^1[RANCH DATABASE]^7 Failed to add rsg_ranch_owners.price_paid: %s'):format(tostring(err)))
     end
 
     if failed > 0 then

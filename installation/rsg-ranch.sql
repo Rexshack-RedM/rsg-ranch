@@ -101,9 +101,13 @@ CREATE TABLE IF NOT EXISTS `rsg_ranch_owners` (
   `ranchid` varchar(50) NOT NULL,
   `citizenid` varchar(50) NOT NULL,
   `purchased_at` int(10) unsigned NOT NULL,
+  `price_paid` int(10) unsigned DEFAULT NULL,
   PRIMARY KEY (`ranchid`),
   KEY `idx_citizenid` (`citizenid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Upgrading a manual install from before 3.8.0? Run this once:
+-- ALTER TABLE `rsg_ranch_owners` ADD COLUMN `price_paid` int(10) unsigned DEFAULT NULL;
 
 CREATE TABLE IF NOT EXISTS `rsg_ranch_watertroughs` (
   `id` int(11) NOT NULL AUTO_INCREMENT,

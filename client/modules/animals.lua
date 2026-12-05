@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 ---------------------------------------------
@@ -29,9 +33,10 @@ local AnimalDisplayNames = {
     ['a_c_sheep_01'] = 'sv_animal_sheep',
 }
 
-local function GetAnimalDisplayName(model)
+-- global: also used by herding.lua and salepoint.lua
+function GetAnimalDisplayName(model)
     if not model then return locale('cl_ranch_animal') end
-    return AnimalDisplayNames[model] and locale(AnimalDisplayNames[model]) or model
+    return AnimalDisplayNames[model] and locale(AnimalDisplayNames[model]) or locale('sv_animal_generic')
 end
 
 -- Looks up the latest cached data for an animal by id (falls back to nil if it isn't
@@ -101,28 +106,15 @@ local SpawnManager = {
 
 -- Initialize spawn manager
 function SpawnManager:Initialize()
-    self.entities = {}
-    self.pending = {}
-    self.blips = {}
-    self.blipColorMods = {}
-    
-    -- Clean up any orphaned entities from previous sessions
-    CreateThread(function()
-        Wait(2000) -- Wait for player to fully load
-        self:CleanupOrphanedEntities()
-    end)
-    
-    -- Start the spawn check thread
+    if self.started then return end
+    self.started = true
+
     CreateThread(function()
         while true do
             self:CheckSpawnRequests()
             Wait(self.config.checkInterval)
         end
     end)
-    
-    if Config.Debug then
-        print('^2[SPAWN MANAGER]^7 Initialized new spawn system')
-    end
 end
 
 -- Check what animals need to be spawned/despawned
@@ -247,59 +239,18 @@ function SpawnManager:SpawnAnimal(animalId, animalData, networkId, isCreator)
         end
     end
     
-    -- If we have a networkId but are not the creator, wait for the entity to sync
+    -- Someone else created it: wait for the networked entity to reach us
     if networkId and not isCreator then
-        -- Try to get the existing networked entity
-        local entity = NetworkGetEntityFromNetworkId(networkId)
-        if DoesEntityExist(entity) then
-            if Config.Debug then
-                print('^2[SPAWN MANAGER]^7 Using synced networked entity ' .. entity .. ' for animal ' .. animalId .. ' (netId: ' .. networkId .. ')')
-            end
-            self:ConfigureAnimalEntity(entity, animalData)
-            self.entities[animalId] = {
-                entity = entity,
-                data = animalData,
-                spawnTime = GetGameTimer(),
-                networkId = networkId
-            }
-            self.pending[animalId] = nil
-            self:SetupAnimalInteraction(entity, animalData)
-            self:CreateOrUpdateAnimalBlip(animalId)
-            if Config.AnimalWanderingEnabled then
-                self:SetupAnimalWandering(animalId, entity, animalData)
-            end
-            return true
-        end
-        
-        -- Entity doesn't exist yet, wait a bit and retry
-        if Config.Debug then
-            print('^3[SPAWN MANAGER]^7 Waiting for networked entity to sync for animal ' .. animalId .. ' (netId: ' .. networkId .. ')')
-        end
         CreateThread(function()
-            for i = 1, 10 do
-                Wait(500)
-                local entity = NetworkGetEntityFromNetworkId(networkId)
-                if DoesEntityExist(entity) then
-                    if Config.Debug then
-                        print('^2[SPAWN MANAGER]^7 Synced networked entity ' .. entity .. ' for animal ' .. animalId .. ' after ' .. (i * 500) .. 'ms')
-                    end
+            for _ = 1, 10 do
+                local entity = NetworkDoesNetworkIdExist(networkId) and NetworkGetEntityFromNetworkId(networkId) or 0
+                if entity ~= 0 and DoesEntityExist(entity) then
                     self:ConfigureAnimalEntity(entity, animalData)
-                    self.entities[animalId] = {
-                        entity = entity,
-                        data = animalData,
-                        spawnTime = GetGameTimer(),
-                        networkId = networkId
-                    }
-                    self.pending[animalId] = nil
-                    self:SetupAnimalInteraction(entity, animalData)
-                    self:CreateOrUpdateAnimalBlip(animalId)
-                    if Config.AnimalWanderingEnabled then
-                        self:SetupAnimalWandering(animalId, entity, animalData)
-                    end
+                    self:TrackAnimal(animalId, animalData, entity, networkId)
                     return
                 end
+                Wait(500)
             end
-            -- Timed out
             if Config.Debug then
                 print('^1[SPAWN MANAGER]^7 Timed out waiting for networked entity for animal ' .. animalId)
             end
@@ -307,77 +258,49 @@ function SpawnManager:SpawnAnimal(animalId, animalData, networkId, isCreator)
         end)
         return true
     end
-    
+
     -- Only create if we are the creator
-    if not isCreator then
-        if Config.Debug then
-            print('^3[SPAWN MANAGER]^7 Not creator and no networkId, cannot spawn animal ' .. animalId)
-        end
-        self.pending[animalId] = nil
-        return false
-    end
-    
-    local entity, newNetworkId = self:CreateAnimalEntity(animalData, nil)
+    local entity, newNetworkId
+    if isCreator then entity, newNetworkId = self:CreateAnimalEntity(animalData) end
     if not entity then
-        if Config.Debug then
-            print('^1[SPAWN MANAGER]^7 Failed to create entity for animal ' .. animalId)
-        end
         self.pending[animalId] = nil
         return false
     end
-    
-    -- Store entity with metadata including network ID
+
+    -- lets the cleanup command tell our animals apart from wild or other scripts' ones
+    Entity(entity).state:set('rsgRanchAnimal', animalId, true)
+    TriggerServerEvent('rsg-ranch:server:registerAnimalNetworkId', animalId, newNetworkId)
+    self:TrackAnimal(animalId, animalData, entity, newNetworkId)
+    return true
+end
+
+-- Remember a spawned animal and attach its target, blip and wandering
+function SpawnManager:TrackAnimal(animalId, animalData, entity, networkId)
     self.entities[animalId] = {
         entity = entity,
         data = animalData,
         spawnTime = GetGameTimer(),
-        networkId = newNetworkId or networkId
+        networkId = networkId
     }
-    
-    -- Clean up pending request
     self.pending[animalId] = nil
-    
-    -- Report network ID to server for tracking (we are the creator)
-    if newNetworkId then
-        TriggerServerEvent('rsg-ranch:server:registerAnimalNetworkId', animalId, newNetworkId)
-    end
-    
-    -- Setup interaction (restricted to ranch staff via canInteract)
     self:SetupAnimalInteraction(entity, animalData)
     self:CreateOrUpdateAnimalBlip(animalId)
-    
-    -- Setup wandering behavior if enabled
     if Config.AnimalWanderingEnabled then
         self:SetupAnimalWandering(animalId, entity, animalData)
     end
-    
     if Config.Debug then
-        print('^2[SPAWN MANAGER]^7 Spawned animal ' .. animalId .. ' (entity: ' .. entity .. ', netId: ' .. (newNetworkId or networkId or 'none') .. ')')
+        print('^2[SPAWN MANAGER]^7 Spawned animal ' .. animalId .. ' (entity: ' .. entity .. ')')
     end
-    
-    return true
 end
 
 -- Create the actual animal entity
-function SpawnManager:CreateAnimalEntity(animalData, networkId)
+function SpawnManager:CreateAnimalEntity(animalData)
     local model = GetHashKey(animalData.model)
     
     -- Request model
     RSGCore.Functions.RequestModel(model, 5000)
     if not HasModelLoaded(model) then
         return nil
-    end
-    
-    -- Check if we should use an existing networked entity from server
-    if networkId and networkId > 0 then
-        local entity = NetworkGetEntityFromNetworkId(networkId)
-        if DoesEntityExist(entity) then
-            if Config.Debug then
-                print('^2[SPAWN MANAGER]^7 Using existing networked entity ' .. entity .. ' (netId: ' .. networkId .. ')')
-            end
-            self:ConfigureAnimalEntity(entity, animalData)
-            return entity, networkId
-        end
     end
     
     -- Create the ped as a networked entity (isNetwork = true)
@@ -509,6 +432,7 @@ end
 function SpawnManager:SetupAnimalInteraction(entity, animalData)
     local animalId = tostring(animalData.animalid)
 
+    exports['rsg-target']:removeLocalEntity(entity, 'ranch_animal') -- a re-used ped may still have one
     exports['rsg-target']:addLocalEntity(entity, {
         {
             name = 'ranch_animal',
@@ -523,11 +447,6 @@ function SpawnManager:SetupAnimalInteraction(entity, animalData)
         },
     })
 end
-
--- NOTE: animals are now fed/watered automatically by the ranch's feed/water trough
--- pool (see ProcessAnimalSurvival / BuildRanchTroughPools server-side) as long as the
--- ranch has a stocked trough, so the old manual "Send to Drink"/"Send to Feed" actions
--- and the walk-to-trough simulation below are no longer needed.
 
 -- Setup animal wandering behavior
 function SpawnManager:SetupAnimalWandering(animalId, entity, animalData)
@@ -592,6 +511,9 @@ function SpawnManager:UpdateAnimalWander(animalId)
         return
     end
 
+    -- only the controlling client drives the animal and saves its position
+    if not NetworkHasControlOfEntity(entity) then return end
+
     -- Periodically sync this animal's live position back to the server/DB while it's
     -- freely wandering (following/transporting animals are covered separately by
     -- StartFollowSyncManager and the herding stop handler). Without this the DB only
@@ -622,10 +544,6 @@ function SpawnManager:UpdateAnimalWander(animalId)
             end
         end
     end
-
-    -- Animals are fed/watered automatically server-side (see ProcessAnimalSurvival)
-    -- whenever their ranch has a stocked feed/water trough, so wandering no longer
-    -- gets interrupted to walk to one.
 
     local currentTime = GetGameTimer()
     local timeSinceStateChange = currentTime - wanderState.stateChangeTime
@@ -897,68 +815,24 @@ end
 
 -- Clean up orphaned animal entities (for startup)
 function SpawnManager:CleanupOrphanedEntities()
-    if not PlayerPedId() or not DoesEntityExist(PlayerPedId()) then
-        return
-    end
-    
+    local tracked = {}
+    for _, spawnData in pairs(self.entities) do tracked[spawnData.entity] = true end
+
     local playerCoords = GetEntityCoords(PlayerPedId())
     local cleanedCount = 0
-    local maxRadius = 200
 
-    -- Precompute the set of ranch animal model hashes once instead of hashing on every entity
-    local ranchAnimalModels = {}
-    if Config.AnimalProducts then
-        for animalModel, _ in pairs(Config.AnimalProducts) do
-            ranchAnimalModels[GetHashKey(animalModel)] = true
+    for _, entity in ipairs(GetGamePool('CPed')) do
+        -- only peds carrying our state tag: never wild animals or another resource's livestock
+        if not tracked[entity] and DoesEntityExist(entity) and Entity(entity).state.rsgRanchAnimal
+            and NetworkHasControlOfEntity(entity) and #(playerCoords - GetEntityCoords(entity)) <= 200.0 then
+            exports['rsg-target']:removeLocalEntity(entity, 'ranch_animal')
+            DeletePed(entity)
+            cleanedCount = cleanedCount + 1
         end
     end
-    for _, animalModel in ipairs({'a_c_bull_01', 'a_c_cow', 'a_c_pig_01', 'a_c_sheep_01', 'a_c_hen_01', 'a_c_rooster_01', 'a_c_goat_01'}) do
-        ranchAnimalModels[GetHashKey(animalModel)] = true
-    end
 
-    -- Single pass over all world peds at the widest radius we care about
-    local nearbyPeds = GetGamePool('CPed')
-
-    for _, entity in ipairs(nearbyPeds) do
-        if DoesEntityExist(entity) and entity ~= PlayerPedId() then
-            local entityCoords = GetEntityCoords(entity)
-            local distance = #(playerCoords - entityCoords)
-
-            if distance <= maxRadius then
-                local model = GetEntityModel(entity)
-
-                if ranchAnimalModels[model] then
-                    -- Check if this entity is tracked by our spawn manager
-                    local isTracked = false
-                    for _, spawnData in pairs(self.entities) do
-                        if spawnData.entity == entity then
-                            isTracked = true
-                            break
-                        end
-                    end
-
-                    -- If it's not tracked, it's likely orphaned from a previous session
-                    if not isTracked then
-                        -- Remove any rsg-target interactions
-                        exports['rsg-target']:removeLocalEntity(entity, {'ranch_animal'})
-
-                        -- Delete the orphaned entity
-                        DeletePed(entity)
-                        cleanedCount = cleanedCount + 1
-
-                        if Config.Debug then
-                            print('^1[SPAWN MANAGER]^7 Cleaned up orphaned animal entity: ' .. entity .. ' (model: ' .. model .. ')')
-                        end
-                    end
-                end
-            end
-        end
-    end
-    
-    if Config.Debug and cleanedCount > 0 then
-        print('^3[SPAWN MANAGER]^7 Startup cleanup completed - removed ' .. cleanedCount .. ' orphaned animal entities')
-    elseif Config.Debug then
-        print('^2[SPAWN MANAGER]^7 Startup cleanup completed - no orphaned entities found')
+    if Config.Debug then
+        print('^2[SPAWN MANAGER]^7 Cleanup removed ' .. cleanedCount .. ' orphaned animals')
     end
 end
 
@@ -1771,7 +1645,11 @@ function GetAnimalEntityById(animalId)
 end
 
 exports('GetAnimalEntityById', GetAnimalEntityById)
-exports('GetAnimalDataCache', function() return animalDataCache end)
+function GetAnimalDataCache()
+    return animalDataCache
+end
+
+exports('GetAnimalDataCache', GetAnimalDataCache)
 
 ---------------------------------------------
 -- Debug Commands
@@ -1909,10 +1787,10 @@ RegisterNetEvent('rsg-ranch:client:findBreedingPartner', function(data)
             end
             
             table.insert(options, {
-                title = locale('cl_animals_title_102'):format(genderIcon, partner.gender:gsub("^%l", string.upper), partner.animalid),
+                title = locale('cl_animals_title_102'):format(genderIcon, locale(partner.gender == 'male' and 'ui_gender_male' or 'ui_gender_female'), partner.animalid),
                 description = description,
                 metadata = {
-                    { label = locale('cl_animals_label_103'), value = partner.canBreed and 'Ready' or 'Not Ready' },
+                    { label = locale('cl_animals_label_103'), value = locale(partner.canBreed and 'cl_breed_status_ready' or 'cl_breed_status_not_ready') },
                     { label = locale('cl_animals_label_104'), value = math.floor(partner.health) .. '%' },
                     { label = locale('cl_animals_label_105'), value = locale('cl_distance_m'):format(partner.distance) }
                 },
@@ -2087,32 +1965,6 @@ AddEventHandler('onResourceStop', function(resourceName)
     SpawnManager:ClearAll()
     transportingAnimals = {}
     followStates = {}
-end)
-
--- Cleanup on resource start to remove orphaned entities
-AddEventHandler('onResourceStart', function(resourceName)
-    if GetCurrentResourceName() ~= resourceName then return end
-    
-    -- Wait a bit for other resources to load
-    CreateThread(function()
-        Wait(3000)
-        
-        -- Only cleanup if player is loaded
-        if PlayerPedId() and DoesEntityExist(PlayerPedId()) then
-            if Config.Debug then
-                print('^3[SPAWN MANAGER]^7 Resource restarted - cleaning up orphaned entities')
-            end
-            
-            -- Initialize SpawnManager if not already done
-            if not SpawnManager.entities then
-                SpawnManager.entities = {}
-                SpawnManager.pending = {}
-            end
-            
-            -- Clean up orphaned entities
-            SpawnManager:CleanupOrphanedEntities()
-        end
-    end)
 end)
 
 ---------------------------------------------

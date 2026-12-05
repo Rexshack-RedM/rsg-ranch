@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 -- rsg-core callback wrapper: handlers keep returning values, rsg-core answers via cb
@@ -193,34 +197,17 @@ end)
 -- staff helpers (online + offline)
 ---------------------------------------------
 local function GetStaff(ranchid)
-    local list, seen = {}, {}
-    for _, id in ipairs(RSGCore.Functions.GetPlayers()) do
-        local P = RSGCore.Functions.GetPlayer(id)
-        if P and P.PlayerData.job.name == ranchid then
-            seen[P.PlayerData.citizenid] = true
-            list[#list + 1] = {
-                citizenid = P.PlayerData.citizenid,
-                name = P.PlayerData.charinfo.firstname .. ' ' .. P.PlayerData.charinfo.lastname,
-                grade = P.PlayerData.job.grade.level,
-                gradeLabel = P.PlayerData.job.grade.name,
-                online = true,
-                serverId = id,
-            }
-        end
-    end
-    local rows = MySQL.query.await('SELECT citizenid, charinfo, job FROM players WHERE JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', { ranchid }) or {}
-    for _, row in ipairs(rows) do
-        if not seen[row.citizenid] then
-            local ok, job = pcall(json.decode, row.job or '{}')
-            local grade = ok and job and job.grade and tonumber(job.grade.level) or 0
-            list[#list + 1] = {
-                citizenid = row.citizenid,
-                name = decodeName(row.charinfo) or row.citizenid,
-                grade = grade,
-                gradeLabel = ok and job and job.grade and job.grade.name or GradeName(ranchid, grade),
-                online = false,
-            }
-        end
+    local list = {}
+    -- includes staff who are currently on another job (see RanchStaff in server.lua)
+    for _, m in pairs(RanchStaff.All(ranchid)) do
+        list[#list + 1] = {
+            citizenid = m.citizenid,
+            name = m.name,
+            grade = m.grade,
+            gradeLabel = m.grade_label or GradeName(ranchid, m.grade),
+            online = m.is_online,
+            serverId = m.source,
+        }
     end
     table.sort(list, function(a, b) if a.grade ~= b.grade then return a.grade > b.grade end return a.name < b.name end)
     return list

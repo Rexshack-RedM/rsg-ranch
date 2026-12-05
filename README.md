@@ -1,6 +1,8 @@
 # rsg-ranch
 
-**Version 3.7.2**
+**Version 3.8.0**
+
+Full technical documentation: [DOCS.md](DOCS.md)
 
 A complete livestock ranching system for **RedM** servers running the **RSG Framework**. Buy a ranch, hire staff, raise cattle, pigs, sheep and chickens, keep them fed and watered, breed them, collect their produce, and sell or slaughter them for profit, all managed from an in-game ranch menu.
 
@@ -36,7 +38,7 @@ A full NUI dashboard opened at the ranch NPC, with tabs for:
 ### Feeding and watering
 - Place **feed troughs** and **water troughs** anywhere on the ranch. Animals feed and drink from them automatically when they get hungry or thirsty.
 - Refill feed troughs with **feed bags** and water troughs with a **full water bucket**.
-- Move or remove troughs at any time.
+- Move or remove troughs at any time. Removing one returns the item, and a part-used trough keeps its remaining uses when placed again.
 - Water buckets are filled at **rsg-wellpump** pumps (a separate resource that also handles bucket uses).
 - You can also send an individual animal to the nearest trough from its action menu.
 
@@ -75,6 +77,8 @@ A full NUI dashboard opened at the ranch NPC, with tabs for:
 
 ---
 
+Also required since 3.8.0: **rsg-gizmo** (prop placement).
+
 ## Installation
 
 1. **Add the resource.** Put the `rsg-ranch` folder in your resources folder, then add it to `server.cfg` after its dependencies:
@@ -85,6 +89,7 @@ A full NUI dashboard opened at the ranch NPC, with tabs for:
    ensure rsg-inventory
    ensure rsg-wellpump
    ensure rsg-society
+   ensure rsg-gizmo
    ensure rsg-ranch
    ```
 
@@ -120,13 +125,14 @@ Everything is in `shared/config.lua`, and each option has a comment explaining i
 
 | Section | Key options |
 |---|---|
-| **General** | `Config.Debug`, `Config.ServerNotify`, `Config.MaxRanchAnimals` |
-| **Ranches** | `Config.RanchLocations` (name, NPC, blip, spawnpoint, price), `Config.RanchBossGrade`, `Config.RanchSellRefundPercentage`, `Config.RanchMenuDistance`, `Config.RanchConsentTimeout` |
+| **General** | `Config.Debug`, `Config.ServerNotify`, `Config.MaxRanchAnimals`, `Config.AutoDatabase` |
+| **Menus** | `Config.AllowPushToTalkWhileOpen` (default `true`), `Config.PushToTalkControls` |
+| **Ranches** | `Config.RanchLocations` (name, NPC, blip, spawnpoint, price), `Config.RanchBossGrade`, `Config.RanchSellRefundPercentage` (of the price paid), `Config.RanchMenuDistance`, `Config.RanchConsentTimeout` |
 | **Storage** | `Config.RanchStorageSizes`, `Config.MaxAdditionalStorages`, `Config.RanchStorageAccessLevels`, `Config.StorageMinJobGrade` |
 | **Survival** | `Config.AnimalCronJob`, `Config.AnimalFeedWaterCronJob`, `Config.HungerDecayRate`, `Config.ThirstDecayRate`, `Config.HealthDecayRate`, `Config.HealthRegenerationRate` |
 | **Troughs** | `Config.FeedTroughUses`, `Config.FeedTroughRefillPerBagUse`, `Config.FeedTroughHungerThreshold`, the matching `Config.WaterTrough*` options |
 | **Well pump** | Moved to rsg-wellpump (`Config.Item`, `Config.BucketUses`, timings, max per player, owner-only packing) |
-| **Chickens** | `Config.ChickenBuyPrice`, `Config.MaxChickensPerCoop`, `Config.EggProductionInterval`, `Config.ChickenEggChance`, `Config.ChickenCoopFeedDecayInterval` |
+| **Chickens** | `Config.ChickenBuyPrice`, `Config.ChickenRefundPercentage`, `Config.MaxChickensPerCoop`, `Config.EggProductionInterval`, `Config.ChickenEggChance`, `Config.ChickenCoopFeedDecayInterval` |
 | **Buying** | `Config.BullBuyPrice` / `CowBuyPrice` / `PigBuyPrice` / `SheepBuyPrice`, `Config.LivestockDeliveryPrice`, `Config.PigDeliveryOnly`, `Config.PigChooseGenderOnBuy`, `Config.BuyPointLocations` |
 | **Selling** | `Config.BaseSellPrices`, `Config.AgePricing`, `Config.MinAgeToSell`, `Config.PrimeAgeStart` / `PrimeAgeEnd` / `OldAgeStart`, `Config.SalePointLocations`, `Config.RequireAnimalPresent` |
 | **Slaughter** | `Config.PigSlaughterYield`, `Config.CowSlaughterYield`, `Config.SheepSlaughterYield` and the joint item names |
@@ -158,13 +164,18 @@ Everything is in `shared/config.lua`, and each option has a comment explaining i
 3. If you picked it up yourself, lead it home with **Follow** in the animal's menu, or use `/herd`.
 
 ### Day-to-day care
-- Order **feed troughs**, **water troughs** and **feed bags** from the Supplies tab, then use the items to place them. Rotate with the arrow keys, confirm with **E** and cancel with **Backspace**.
+- Order **feed troughs**, **water troughs** and **feed bags** from the Supplies tab, then use the items to place them. Position them with the **rsg-gizmo** placement controls shown on screen.
 - Keep troughs topped up. Look at a trough to refill, move or remove it.
 - Fill buckets at a **well pump** (place one with the `ranch_wellpump` or `tool_wellpump` item, handled by rsg-wellpump), then use the full bucket on a water trough.
 - Look at an animal to check its stats, make it follow you, send it to a trough, collect its produce, or find a breeding partner.
 
 ### Chickens
 Place a **chicken coop**, buy chickens from it, feed it with feed bags, and collect eggs when they're ready.
+
+Removing a coop returns the coop item. Collect its eggs first. Any chickens are sold for `Config.ChickenRefundPercentage` of their price (50% by default), paid to the player removing it, who needs permission to sell.
+
+### Herd limit
+Births count towards `Config.MaxRanchAnimals`. A full ranch delays the birth until there is room; a litter that only partly fits is trimmed.
 
 ### Selling
 - **Cattle:** herd them to a **Livestock Market**, talk to the dealer, and sell one animal or the whole herd that's present.
@@ -180,7 +191,7 @@ Open the **Staff** tab to hire a nearby player (they get an accept/decline promp
 | `/herd` | Open the herding menu (Ranch Hand and above) |
 | `/herdselectstatus` | Show how many animals you have selected for herding |
 | `/herdclear` | Clear your herding selection |
-| `/cleanupranchanimals` | Respawn your local ranch animals if any get stuck or duplicated |
+| `/cleanupranchanimals` | Respawn your local ranch animals if any get stuck or duplicated (only removes animals this script spawned) |
 | `/ranchadmin` | Open the ranch admin panel (admins only) |
 
 ---
@@ -216,16 +227,7 @@ Every admin action is re-checked on the server and printed to the server console
 
 ## Changelog
 
-**3.3.0**
-- Optional rsg-skills integration: ranching XP and `sell_bonus` perk on animal sales (`Config.Skills`).
-
-### 3.1.1
-- **Security:** the ranch Market (sell / slaughter) now checks the `canSell` permission on the server. Ranch Hands could previously sell or slaughter the owner's livestock for their own cash; the Market tab is now hidden for grades without `canSell`.
-- **Security:** animal spawn requests take the model and position from the database. A client could previously register a fake animal with any model and coordinates and have it broadcast to nearby players.
-- **Security:** placed-prop coordinates are validated as real, finite numbers; buying two different ranches at once is locked per player.
-- **Permissions:** new `canManageProps` permission (Ranch Hand and up by default) for moving and removing troughs and chicken coops, so trainees can't wipe a ranch's props.
-- **UX:** item pick-up / use pop-ups no longer show twice (rsg-inventory already shows them on `AddItem` / `RemoveItem`).
-- **Clean-up:** `AddItem` calls use the current `info`-before-`slot` order; removed unused config options (`Config.Keybinds`, `PlacementRotationStep`, `AnimalDistanceSpawn`, `BuyPointSpawnDistance`, `FeedTroughFeedCooldown`, `WaterTroughDrinkCooldown`, `ImmediateHealthBoost`, `ProductionCheckInterval` and the placeholder `Bull/Cow/Pig/SheepSellPrice`; sale prices come from `Config.BaseSellPrices`).
+See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -247,3 +249,9 @@ Optional. With `rsg-skills` started (`Config.Skills`), selling animals awards ra
 ## Database
 
 Tables (`rsg_ranch_animals`, `rsg_ranch_feedtroughs`, `rsg_ranch_storages`, `rsg_ranch_owners`, `rsg_ranch_watertroughs`, `rsg_ranch_orders`, `rsg_ranch_chickencoops`, `rsg_ranch_settings`, `rsg_ranch_custom`) are created automatically on first start while `Config.AutoDatabase = true` (default); the database user needs `CREATE` permission. To install manually, set `Config.AutoDatabase = false` in the config and import `installation/rsg-ranch.sql` once.
+
+## License
+
+GPL-3.0-or-later. Free software, without any warranty. See [LICENSE](LICENSE).
+
+Support: https://rexshack.tebex.store

@@ -1,6 +1,9 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 local buyPointNPCs = {} -- Track spawned buy point NPCs
-local buyPointBlips = {} -- Track spawned buy point blips
 
 ---------------------------------------------
 -- confirm animal purchase
@@ -279,21 +282,6 @@ local function OpenBuyMenu(buyPointData)
 end
 
 ---------------------------------------------
--- buy point blips
----------------------------------------------
-CreateThread(function()
-    for i, buyPointData in pairs(Config.BuyPointLocations) do
-        if buyPointData.showblip == true then
-            local BuyBlip = Citizen.InvokeNative(0x5A039BB0BCA604B6, joaat(buyPointData.blipsprite), buyPointData.coords.x, buyPointData.coords.y, buyPointData.coords.z)
-            SetBlipSprite(BuyBlip, joaat(buyPointData.blipsprite), true)
-            SetBlipScale(BuyBlip, buyPointData.blipscale)
-            Citizen.InvokeNative(0x9CB1A1623062F402, BuyBlip, buyPointData.blipname)
-            buyPointBlips[i] = BuyBlip -- Track the blip for cleanup
-        end
-    end
-end)
-
----------------------------------------------
 -- buy point npcs
 ---------------------------------------------
 -- Function to clean up any existing buy point NPCs (in case of improper restart)
@@ -381,18 +369,7 @@ AddEventHandler('onResourceStop', function(resourceName)
         buyPointNPCs[i] = nil
     end
     
-    -- Clean up buy point blips
-    for i, blip in pairs(buyPointBlips) do
-        if DoesBlipExist(blip) then
-            RemoveBlip(blip)
-            if Config.Debug then
-                print('^1[BUYPOINT DEBUG]^7 Cleaned up buy point blip ' .. i .. ' (blip: ' .. blip .. ')')
-            end
-        end
-        buyPointBlips[i] = nil
-    end
-    
     if Config.Debug then
-        print('^2[BUYPOINT DEBUG]^7 All buy point NPCs and blips cleaned up')
+        print('^2[BUYPOINT DEBUG]^7 All buy point NPCs cleaned up')
     end
 end)

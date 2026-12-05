@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 
 -- rsg-skills (optional). A table (not locals) because this file is near the Lua local-variable limit.
@@ -117,6 +121,48 @@ function RanchWithLock(key, fn)
 end
 
 ---------------------------------------------
+-- prop events (refill / feed / delete / chickens / eggs) run one at a time per
+-- ranch, so two players can't both pay for one refill or both take back one prop.
+-- Keyed on the player's job, never on a client-sent id.
+---------------------------------------------
+function RanchPropEvent(event, handler)
+    RegisterNetEvent(event, function(propId)
+        local src = source
+        local Player = RSGCore.Functions.GetPlayer(src)
+        if not Player or not propId then return end
+        if not RanchWithLock('props:' .. tostring(Player.PlayerData.job.name), function() handler(src, propId) end) then
+            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_311')})
+        end
+    end)
+end
+
+-- inventory slot of the prop item each player used to start placement
+PropPlaceSlot = {}
+
+-- the trough item being placed (the used slot if it still holds one) and the uses it carries.
+-- Picked-up troughs keep their remaining uses in item info; new ones are full.
+function RanchPlacementItem(src, Player, itemName, maxUses)
+    local slot = PropPlaceSlot[src]
+    local item = slot and exports['rsg-inventory']:GetItemBySlot(src, slot)
+    if not item or item.name ~= itemName then item = Player.Functions.GetItemByName(itemName) end
+    if not item or item.amount < 1 then return nil end
+    local uses = tonumber(item.info and item.info.uses) or maxUses
+    return item, math.floor(math.max(0, math.min(maxUses, uses)))
+end
+
+-- give a picked-up trough back; a part-used one remembers its uses so
+-- picking up and placing again is never a free refill
+function RanchReturnTrough(src, itemName, uses, maxUses)
+    local info = nil
+    if (uses or 0) < maxUses then info = { uses = math.max(0, uses or 0) } end
+    return exports['rsg-inventory']:AddItem(src, itemName, 1, info, nil, 'rsg-ranch')
+end
+
+AddEventHandler('playerDropped', function()
+    PropPlaceSlot[source] = nil
+end)
+
+---------------------------------------------
 -- send the full animal list to one client (or -1 for everyone).
 -- The server previously called TriggerEvent('rsg-ranch:server:refreshAnimals')
 -- to "refresh all clients", but a server-side TriggerEvent has no player
@@ -221,32 +267,111 @@ local function DenyPermission(src)
 end
 
 ---------------------------------------------
--- Fire every member of staff at a ranch (used when a ranch is sold outright
--- and closes for business). Handles online and offline employees, and
--- cleans up the rsg-core multijob list for each. Pass exceptCitizenid to skip one player
--- (e.g. keep a new owner employed during a transfer-style operation).
+-- Ranch staff = everyone with the ranch job active OR held in their rsg-core multijob list
+-- (a player who switched to another job is still employed and can switch back).
+-- Global table (not locals) to stay under Lua's 200 local limit.
 ---------------------------------------------
-local function FireAllRanchStaff(ranchid, exceptCitizenid)
-    local processedCitizenIds = {}
+RanchStaff = {}
 
-    -- Online players first
+local function GradeLabel(ranchid, grade)
+    local ok, def = pcall(RSGCore.Functions.GetJobDefinition, ranchid)
+    local info = ok and def and def.grades and def.grades[tostring(grade)]
+    return info and info.name or tostring(grade)
+end
+
+-- returns { [citizenid] = { citizenid, name, grade, grade_label, is_online, source? } }
+function RanchStaff.All(ranchid)
+    local staff = {}
+    local held = {}
+    local ok, rows = pcall(MySQL.query.await, 'SELECT citizenid, grade FROM player_jobs WHERE job = ?', { ranchid })
+    for _, row in ipairs(ok and rows or {}) do held[row.citizenid] = tonumber(row.grade) or 0 end
+
+    local function add(cid, charinfo, job, online, source)
+        local grade, label
+        if job and job.name == ranchid then
+            grade = tonumber(job.grade and job.grade.level) or 0
+            label = job.grade and job.grade.name
+        else
+            grade = held[cid]
+        end
+        if not grade then return end
+        staff[cid] = {
+            citizenid = cid,
+            name = charinfo and charinfo.firstname and (charinfo.firstname .. ' ' .. (charinfo.lastname or '')) or cid,
+            grade = grade,
+            grade_label = label or GradeLabel(ranchid, grade),
+            is_online = online,
+            source = source,
+        }
+    end
+
+    local online = {}
     for _, playerId in ipairs(RSGCore.Functions.GetPlayers()) do
-        local targetPlayer = RSGCore.Functions.GetPlayer(playerId)
-        if targetPlayer and targetPlayer.PlayerData.job.name == ranchid and targetPlayer.PlayerData.citizenid ~= exceptCitizenid then
-            targetPlayer.Functions.SetJob('unemployed', 0)
-            MultijobRemoveJob(targetPlayer.PlayerData.citizenid, ranchid)
-            TriggerClientEvent('RSGCore:Client:Notify', playerId, {type = 'error', description = locale('sv_server_description_1')})
-            processedCitizenIds[targetPlayer.PlayerData.citizenid] = true
+        local P = RSGCore.Functions.GetPlayer(playerId)
+        if P then
+            local pd = P.PlayerData
+            online[pd.citizenid] = true
+            add(pd.citizenid, pd.charinfo, pd.job, true, pd.source)
         end
     end
 
-    -- Then anyone offline who still has this ranch's job in the database
-    local offlineRows = MySQL.query.await('SELECT citizenid FROM players WHERE JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', {ranchid})
-    if offlineRows then
-        for _, row in ipairs(offlineRows) do
-            if row.citizenid ~= exceptCitizenid and not processedCitizenIds[row.citizenid] then
-                MySQL.update('UPDATE players SET job = JSON_SET(JSON_SET(job, "$.name", "unemployed"), "$.grade", JSON_OBJECT("level", 0, "name", "Unemployed")) WHERE citizenid = ?', {row.citizenid})
-                MultijobRemoveJob(row.citizenid, ranchid)
+    local function addRows(dbRows)
+        for _, row in ipairs(dbRows or {}) do
+            if not online[row.citizenid] and not staff[row.citizenid] then
+                local okInfo, charinfo = pcall(json.decode, row.charinfo or '{}')
+                local okJob, job = pcall(json.decode, row.job or '{}')
+                add(row.citizenid, okInfo and charinfo or nil, okJob and job or nil, false)
+            end
+        end
+    end
+
+    addRows(MySQL.query.await('SELECT citizenid, charinfo, job FROM players WHERE JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', { ranchid }))
+    local ids = {}
+    for cid in pairs(held) do
+        if not online[cid] and not staff[cid] then ids[#ids + 1] = cid end
+    end
+    if #ids > 0 then
+        addRows(MySQL.query.await('SELECT citizenid, charinfo, job FROM players WHERE citizenid IN (?)', { ids }))
+    end
+    return staff
+end
+
+function RanchStaff.Get(ranchid, citizenid)
+    return RanchStaff.All(ranchid)[citizenid]
+end
+
+-- take the ranch job off someone, online or offline, whether or not it is their active job
+function RanchStaff.Remove(ranchid, citizenid)
+    local Target = RSGCore.Functions.GetPlayerByCitizenId(citizenid)
+    if Target then
+        if Target.PlayerData.job.name == ranchid then Target.Functions.SetJob('unemployed', 0) end
+    else
+        MySQL.update.await('UPDATE players SET job = JSON_SET(JSON_SET(job, "$.name", "unemployed"), "$.grade", JSON_OBJECT("level", 0, "name", "Unemployed")) WHERE citizenid = ? AND JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', { citizenid, ranchid })
+    end
+    MultijobRemoveJob(citizenid, ranchid)
+end
+
+-- change grade in both the multijob list and the active job
+function RanchStaff.SetGrade(ranchid, citizenid, grade)
+    local ok, reason = MultijobAddJob(citizenid, ranchid, grade)
+    -- 'max_jobs' means the ranch job is only their active job (not in the list): still change it
+    if not ok and reason ~= 'max_jobs' then return false, reason end
+    local Target = RSGCore.Functions.GetPlayerByCitizenId(citizenid)
+    if Target then
+        if Target.PlayerData.job.name == ranchid then Target.Functions.SetJob(ranchid, grade) end
+    else
+        MySQL.update.await('UPDATE players SET job = JSON_SET(job, "$.grade", JSON_OBJECT("level", ?, "name", ?)) WHERE citizenid = ? AND JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', { grade, GradeLabel(ranchid, grade), citizenid, ranchid })
+    end
+    return true
+end
+
+-- Fire every member of staff at a ranch (sold or reset). exceptCitizenid is kept on.
+local function FireAllRanchStaff(ranchid, exceptCitizenid)
+    for citizenid, member in pairs(RanchStaff.All(ranchid)) do
+        if citizenid ~= exceptCitizenid then
+            RanchStaff.Remove(ranchid, citizenid)
+            if member.source then
+                TriggerClientEvent('RSGCore:Client:Notify', member.source, {type = 'error', description = locale('sv_server_description_1')})
             end
         end
     end
@@ -415,7 +540,7 @@ end
 local SpawnController = {
     activeSpawns = {},      -- [animalId] = {players, spawnTime, networkId, pos}
     config = {
-        maxSpawnsPerPlayer = 10,    -- Max animals a single player can have spawned
+        maxSpawnsPerPlayer = 100,   -- Max animals a single player can have spawned (several ranches can be in range)
         cleanupInterval = 60000,    -- Cleanup interval (1 minute)
         broadcastRadius = 150.0     -- Radius to broadcast spawns to nearby players
     }
@@ -1095,6 +1220,7 @@ end
 -- Register feedtrough as a useable item, starts client-side placement preview
 RSGCore.Functions.CreateUseableItem(Config.FeedTroughItem, function(source, item)
     local src = source
+    PropPlaceSlot[src] = item and item.slot
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1116,6 +1242,7 @@ RegisterNetEvent('rsg-ranch:server:placeFeedTrough', function(pos_x, pos_y, pos_
     end
 
     if not ValidCoords(pos_x, pos_y, pos_z, pos_w) then return end
+    if not exports['rsg-gizmo']:IsPlacementValid(src, vector3(pos_x, pos_y, pos_z), Config.PropPlacementMaxDistance) then return end
 
     -- Never trust client-supplied coords - the player must actually be near where they claim to place it
     local playerCoords = GetEntityCoords(GetPlayerPed(src))
@@ -1125,8 +1252,8 @@ RegisterNetEvent('rsg-ranch:server:placeFeedTrough', function(pos_x, pos_y, pos_
     end
 
     -- Re-check the item is still present (placement preview takes a moment client-side)
-    local hasItem = Player.Functions.GetItemByName(Config.FeedTroughItem)
-    if not hasItem or hasItem.amount < 1 then
+    local trough, uses = RanchPlacementItem(src, Player, Config.FeedTroughItem, Config.FeedTroughUses)
+    if not trough then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_26')})
         return
     end
@@ -1140,7 +1267,7 @@ RegisterNetEvent('rsg-ranch:server:placeFeedTrough', function(pos_x, pos_y, pos_
 
     -- Take the item first and check it actually came off - never assume RemoveItem
     -- succeeded just because GetItemByName saw it a moment ago
-    local itemRemoved = exports['rsg-inventory']:RemoveItem(src, Config.FeedTroughItem, 1, nil, 'rsg-ranch')
+    local itemRemoved = exports['rsg-inventory']:RemoveItem(src, Config.FeedTroughItem, 1, trough.slot, 'rsg-ranch')
     if not itemRemoved then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_28')})
         return
@@ -1149,13 +1276,13 @@ RegisterNetEvent('rsg-ranch:server:placeFeedTrough', function(pos_x, pos_y, pos_
     local createdAt = os.time()
     local insertSuccess, insertResult = pcall(function()
         return MySQL.insert.await('INSERT INTO rsg_ranch_feedtroughs (feedtroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses, placed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', {
-            feedtroughid, ranchid, pos_x, pos_y, pos_z, pos_w or 0.0, Config.FeedTroughUses, Player.PlayerData.citizenid, createdAt
+            feedtroughid, ranchid, pos_x, pos_y, pos_z, pos_w or 0.0, uses, Player.PlayerData.citizenid, createdAt
         })
     end)
 
     if not insertSuccess or not insertResult then
         -- Insert failed after the item was already taken - give it back
-        exports['rsg-inventory']:AddItem(src, Config.FeedTroughItem, 1, nil, nil, 'rsg-ranch')
+        exports['rsg-inventory']:AddItem(src, Config.FeedTroughItem, 1, trough.info, nil, 'rsg-ranch')
         if Config.Debug then
             print('^1[ERROR]^7 Failed to insert feed trough: ' .. tostring(insertResult))
         end
@@ -1171,7 +1298,7 @@ RegisterNetEvent('rsg-ranch:server:placeFeedTrough', function(pos_x, pos_y, pos_
         pos_y = pos_y,
         pos_z = pos_z,
         pos_w = pos_w or 0.0,
-        uses = Config.FeedTroughUses
+        uses = uses
     }
 
     -- Broadcast to everyone so nearby clients (and animal AI) can see it immediately
@@ -1187,27 +1314,13 @@ end)
 RegisterNetEvent('rsg-ranch:server:refreshFeedTroughs', function()
     local src = source
     if RefreshOnCooldown(src, 'feed') then return end
-    local success, error = pcall(function()
-        MySQL.query('SELECT feedtroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses FROM rsg_ranch_feedtroughs', {}, function(feedtroughs, err)
-            if err then
-                print('^1[ERROR]^7 Database query failed in refreshFeedTroughs: ' .. tostring(err))
-                return
-            end
-
-            TriggerClientEvent('rsg-ranch:client:spawnFeedTroughs', src, feedtroughs or {})
-        end)
+    MySQL.query('SELECT feedtroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses FROM rsg_ranch_feedtroughs', {}, function(rows)
+        TriggerClientEvent('rsg-ranch:client:spawnFeedTroughs', src, rows or {})
     end)
-
-    if not success then
-        if Config.Debug then
-            print('^1[ERROR]^7 Critical error in refreshFeedTroughs: ' .. tostring(error))
-        end
-    end
 end)
 
 -- Refill a feed trough using a feed bag
-RegisterNetEvent('rsg-ranch:server:refillFeedTrough', function(feedtroughid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:refillFeedTrough', function(src, feedtroughid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1257,7 +1370,7 @@ RegisterNetEvent('rsg-ranch:server:refillFeedTrough', function(feedtroughid)
     end
 
     local updateSuccess, rowsAffected = pcall(function()
-        return MySQL.update.await('UPDATE rsg_ranch_feedtroughs SET uses = ? WHERE feedtroughid = ?', {newUses, feedtroughid})
+        return MySQL.update.await('UPDATE rsg_ranch_feedtroughs SET uses = LEAST(?, uses + ?) WHERE feedtroughid = ?', {Config.FeedTroughUses, addedUses, feedtroughid})
     end)
 
     if not updateSuccess or not rowsAffected or rowsAffected <= 0 then
@@ -1320,7 +1433,7 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveFeedTrough', function(feedtroughid
     if not feedtroughid or not ValidCoords(pos_x, pos_y, pos_z, pos_w) then return end
     if not RanchCan(Player, 'canManageProps') then return DenyPermission(src) end
 
-    local feedtroughRows = MySQL.query.await('SELECT feedtroughid, ranchid FROM rsg_ranch_feedtroughs WHERE feedtroughid = ?', {feedtroughid})
+    local feedtroughRows = MySQL.query.await('SELECT feedtroughid, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_feedtroughs WHERE feedtroughid = ?', {feedtroughid})
     if not feedtroughRows or #feedtroughRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_43')})
         return
@@ -1328,6 +1441,13 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveFeedTrough', function(feedtroughid
 
     if feedtroughRows[1].ranchid ~= Player.PlayerData.job.name then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_44')})
+        return
+    end
+
+    -- the player has to be close to the prop's current spot too, not just the new one
+    local current = feedtroughRows[1]
+    if #(GetEntityCoords(GetPlayerPed(src)) - vector3(current.pos_x, current.pos_y, current.pos_z)) > Config.AnimalInteractionDistance + Config.PropPlacementMaxDistance then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_45')})
         return
     end
 
@@ -1358,8 +1478,7 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveFeedTrough', function(feedtroughid
 end)
 
 -- Ranch staff wants to permanently remove a placed feed trough
-RegisterNetEvent('rsg-ranch:server:deleteFeedTrough', function(feedtroughid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:deleteFeedTrough', function(src, feedtroughid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1370,7 +1489,7 @@ RegisterNetEvent('rsg-ranch:server:deleteFeedTrough', function(feedtroughid)
 
     if not feedtroughid then return end
 
-    local feedtroughRows = MySQL.query.await('SELECT feedtroughid, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_feedtroughs WHERE feedtroughid = ?', {feedtroughid})
+    local feedtroughRows = MySQL.query.await('SELECT feedtroughid, ranchid, pos_x, pos_y, pos_z, uses FROM rsg_ranch_feedtroughs WHERE feedtroughid = ?', {feedtroughid})
     if not feedtroughRows or #feedtroughRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_49')})
         return
@@ -1386,6 +1505,12 @@ RegisterNetEvent('rsg-ranch:server:deleteFeedTrough', function(feedtroughid)
     local feedtroughVec = vector3(feedtrough.pos_x, feedtrough.pos_y, feedtrough.pos_z)
     if #(playerCoords - feedtroughVec) > Config.AnimalInteractionDistance then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_51')})
+        return
+    end
+
+    -- hand the item back first: if it can't be carried, the trough stays where it is
+    if not RanchReturnTrough(src, Config.FeedTroughItem, feedtrough.uses, Config.FeedTroughUses) then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_312')})
         return
     end
 
@@ -1444,6 +1569,7 @@ end
 -- Register watertrough as a useable item, starts client-side placement preview
 RSGCore.Functions.CreateUseableItem(Config.WaterTroughItem, function(source, item)
     local src = source
+    PropPlaceSlot[src] = item and item.slot
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1465,6 +1591,7 @@ RegisterNetEvent('rsg-ranch:server:placeWaterTrough', function(pos_x, pos_y, pos
     end
 
     if not ValidCoords(pos_x, pos_y, pos_z, pos_w) then return end
+    if not exports['rsg-gizmo']:IsPlacementValid(src, vector3(pos_x, pos_y, pos_z), Config.PropPlacementMaxDistance) then return end
 
     -- Never trust client-supplied coords - the player must actually be near where they claim to place it
     local playerCoords = GetEntityCoords(GetPlayerPed(src))
@@ -1474,8 +1601,8 @@ RegisterNetEvent('rsg-ranch:server:placeWaterTrough', function(pos_x, pos_y, pos
     end
 
     -- Re-check the item is still present (placement preview takes a moment client-side)
-    local hasItem = Player.Functions.GetItemByName(Config.WaterTroughItem)
-    if not hasItem or hasItem.amount < 1 then
+    local trough, uses = RanchPlacementItem(src, Player, Config.WaterTroughItem, Config.WaterTroughUses)
+    if not trough then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_56')})
         return
     end
@@ -1488,7 +1615,7 @@ RegisterNetEvent('rsg-ranch:server:placeWaterTrough', function(pos_x, pos_y, pos
     end
 
     -- Take the item first and check it actually came off
-    local itemRemoved = exports['rsg-inventory']:RemoveItem(src, Config.WaterTroughItem, 1, nil, 'rsg-ranch')
+    local itemRemoved = exports['rsg-inventory']:RemoveItem(src, Config.WaterTroughItem, 1, trough.slot, 'rsg-ranch')
     if not itemRemoved then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_58')})
         return
@@ -1497,12 +1624,12 @@ RegisterNetEvent('rsg-ranch:server:placeWaterTrough', function(pos_x, pos_y, pos
     local createdAt = os.time()
     local insertSuccess, insertResult = pcall(function()
         return MySQL.insert.await('INSERT INTO rsg_ranch_watertroughs (watertroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses, placed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', {
-            watertroughid, ranchid, pos_x, pos_y, pos_z, pos_w or 0.0, Config.WaterTroughUses, Player.PlayerData.citizenid, createdAt
+            watertroughid, ranchid, pos_x, pos_y, pos_z, pos_w or 0.0, uses, Player.PlayerData.citizenid, createdAt
         })
     end)
 
     if not insertSuccess or not insertResult then
-        exports['rsg-inventory']:AddItem(src, Config.WaterTroughItem, 1, nil, nil, 'rsg-ranch')
+        exports['rsg-inventory']:AddItem(src, Config.WaterTroughItem, 1, trough.info, nil, 'rsg-ranch')
         if Config.Debug then
             print('^1[ERROR]^7 Failed to insert water trough: ' .. tostring(insertResult))
         end
@@ -1518,7 +1645,7 @@ RegisterNetEvent('rsg-ranch:server:placeWaterTrough', function(pos_x, pos_y, pos
         pos_y = pos_y,
         pos_z = pos_z,
         pos_w = pos_w or 0.0,
-        uses = Config.WaterTroughUses
+        uses = uses
     }
 
     -- Broadcast to everyone so nearby clients (and animal AI) can see it immediately
@@ -1534,27 +1661,13 @@ end)
 RegisterNetEvent('rsg-ranch:server:refreshWaterTroughs', function()
     local src = source
     if RefreshOnCooldown(src, 'water') then return end
-    local success, error = pcall(function()
-        MySQL.query('SELECT watertroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses FROM rsg_ranch_watertroughs', {}, function(watertroughs, err)
-            if err then
-                print('^1[ERROR]^7 Database query failed in refreshWaterTroughs: ' .. tostring(err))
-                return
-            end
-
-            TriggerClientEvent('rsg-ranch:client:spawnWaterTroughs', src, watertroughs or {})
-        end)
+    MySQL.query('SELECT watertroughid, ranchid, pos_x, pos_y, pos_z, pos_w, uses FROM rsg_ranch_watertroughs', {}, function(rows)
+        TriggerClientEvent('rsg-ranch:client:spawnWaterTroughs', src, rows or {})
     end)
-
-    if not success then
-        if Config.Debug then
-            print('^1[ERROR]^7 Critical error in refreshWaterTroughs: ' .. tostring(error))
-        end
-    end
 end)
 
 -- Refill a water trough using a full water bucket (fullbucket, uses stored in item metadata)
-RegisterNetEvent('rsg-ranch:server:refillWaterTrough', function(watertroughid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:refillWaterTrough', function(src, watertroughid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1607,7 +1720,7 @@ RegisterNetEvent('rsg-ranch:server:refillWaterTrough', function(watertroughid)
     end
 
     local updateSuccess, rowsAffected = pcall(function()
-        return MySQL.update.await('UPDATE rsg_ranch_watertroughs SET uses = ? WHERE watertroughid = ?', {newUses, watertroughid})
+        return MySQL.update.await('UPDATE rsg_ranch_watertroughs SET uses = LEAST(?, uses + ?) WHERE watertroughid = ?', {Config.WaterTroughUses, addedUses, watertroughid})
     end)
 
     if not updateSuccess or not rowsAffected or rowsAffected <= 0 then
@@ -1672,7 +1785,7 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveWaterTrough', function(watertrough
     if not watertroughid or not ValidCoords(pos_x, pos_y, pos_z, pos_w) then return end
     if not RanchCan(Player, 'canManageProps') then return DenyPermission(src) end
 
-    local troughRows = MySQL.query.await('SELECT watertroughid, ranchid FROM rsg_ranch_watertroughs WHERE watertroughid = ?', {watertroughid})
+    local troughRows = MySQL.query.await('SELECT watertroughid, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_watertroughs WHERE watertroughid = ?', {watertroughid})
     if not troughRows or #troughRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_74')})
         return
@@ -1680,6 +1793,13 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveWaterTrough', function(watertrough
 
     if troughRows[1].ranchid ~= Player.PlayerData.job.name then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_75')})
+        return
+    end
+
+    -- the player has to be close to the prop's current spot too, not just the new one
+    local current = troughRows[1]
+    if #(GetEntityCoords(GetPlayerPed(src)) - vector3(current.pos_x, current.pos_y, current.pos_z)) > Config.AnimalInteractionDistance + Config.PropPlacementMaxDistance then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_76')})
         return
     end
 
@@ -1710,8 +1830,7 @@ RegisterNetEvent('rsg-ranch:server:confirmMoveWaterTrough', function(watertrough
 end)
 
 -- Ranch staff wants to permanently remove a placed water trough
-RegisterNetEvent('rsg-ranch:server:deleteWaterTrough', function(watertroughid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:deleteWaterTrough', function(src, watertroughid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -1722,7 +1841,7 @@ RegisterNetEvent('rsg-ranch:server:deleteWaterTrough', function(watertroughid)
 
     if not watertroughid then return end
 
-    local troughRows = MySQL.query.await('SELECT watertroughid, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_watertroughs WHERE watertroughid = ?', {watertroughid})
+    local troughRows = MySQL.query.await('SELECT watertroughid, ranchid, pos_x, pos_y, pos_z, uses FROM rsg_ranch_watertroughs WHERE watertroughid = ?', {watertroughid})
     if not troughRows or #troughRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_80')})
         return
@@ -1738,6 +1857,12 @@ RegisterNetEvent('rsg-ranch:server:deleteWaterTrough', function(watertroughid)
     local troughVec = vector3(trough.pos_x, trough.pos_y, trough.pos_z)
     if #(playerCoords - troughVec) > Config.AnimalInteractionDistance then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_82')})
+        return
+    end
+
+    -- hand the item back first: if it can't be carried, the trough stays where it is
+    if not RanchReturnTrough(src, Config.WaterTroughItem, trough.uses, Config.WaterTroughUses) then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_312')})
         return
     end
 
@@ -1820,7 +1945,9 @@ local function RollChickenCoopEggs(coop)
     local perLay = Config.EggsPerChickenPerCycle or 1
 
     local produced = 0
+    local room = (Config.MaxEggsStored or 100) - (coop.eggs_stored or 0)
     for _ = 1, cycles do
+        if produced >= room then break end -- full: an old coop would otherwise loop for a very long time
         for _ = 1, (coop.chickens or 0) do
             if math.random() <= chance then
                 produced = produced + perLay
@@ -1862,6 +1989,15 @@ local function RollChickenCoopFeedLevel(coop)
     return newFeedLevel, cycles, diedOut
 end
 
+-- if the coop's feed has run out, remove its chickens now (don't wait for the cron job)
+local function ApplyCoopStarvation(coop)
+    local _, _, diedOut = RollChickenCoopFeedLevel(coop)
+    if not diedOut then return false end
+    MySQL.update.await('UPDATE rsg_ranch_chickencoops SET chickens = 0, eggs_stored = 0, feed_level = 0, last_feed_update = ? WHERE coopid = ?', {os.time(), coop.coopid})
+    TriggerClientEvent('rsg-ranch:client:updateChickenCoop', -1, coop.coopid, 0)
+    return true
+end
+
 -- Register chickencoop as a useable item, starts client-side placement preview
 RSGCore.Functions.CreateUseableItem(Config.ChickenCoopItem, function(source, item)
     local src = source
@@ -1886,6 +2022,7 @@ RegisterNetEvent('rsg-ranch:server:placeChickenCoop', function(pos_x, pos_y, pos
     end
 
     if not ValidCoords(pos_x, pos_y, pos_z, pos_w) then return end
+    if not exports['rsg-gizmo']:IsPlacementValid(src, vector3(pos_x, pos_y, pos_z), Config.PropPlacementMaxDistance) then return end
 
     -- Never trust client-supplied coords - the player must actually be near where they claim to place it
     local playerCoords = GetEntityCoords(GetPlayerPed(src))
@@ -1955,22 +2092,9 @@ end)
 RegisterNetEvent('rsg-ranch:server:refreshChickenCoops', function()
     local src = source
     if RefreshOnCooldown(src, 'coops') then return end
-    local success, error = pcall(function()
-        MySQL.query('SELECT coopid, ranchid, pos_x, pos_y, pos_z, pos_w, chickens FROM rsg_ranch_chickencoops', {}, function(coops, err)
-            if err then
-                print('^1[ERROR]^7 Database query failed in refreshChickenCoops: ' .. tostring(err))
-                return
-            end
-
-            TriggerClientEvent('rsg-ranch:client:spawnChickenCoops', src, coops or {})
-        end)
+    MySQL.query('SELECT coopid, ranchid, pos_x, pos_y, pos_z, pos_w, chickens FROM rsg_ranch_chickencoops', {}, function(rows)
+        TriggerClientEvent('rsg-ranch:client:spawnChickenCoops', src, rows or {})
     end)
-
-    if not success then
-        if Config.Debug then
-            print('^1[ERROR]^7 Critical error in refreshChickenCoops: ' .. tostring(error))
-        end
-    end
 end)
 
 -- Live status for the "Check Coop" rsg-target option
@@ -1994,8 +2118,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getChickenCoopStatus', functi
 end)
 
 -- Ranch staff buys a chicken for a coop
-RegisterNetEvent('rsg-ranch:server:buyChicken', function(coopid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:buyChicken', function(src, coopid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -2006,7 +2129,7 @@ RegisterNetEvent('rsg-ranch:server:buyChicken', function(coopid)
 
     if not coopid then return end
 
-    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z, chickens, eggs_stored, last_production FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
+    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z, chickens, eggs_stored, last_production, feed_level, last_feed_update FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
     if not coopRows or #coopRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_93')})
         return
@@ -2022,6 +2145,11 @@ RegisterNetEvent('rsg-ranch:server:buyChicken', function(coopid)
     local coopVec = vector3(coop.pos_x, coop.pos_y, coop.pos_z)
     if #(playerCoords - coopVec) > (Config.ChickenCoopInteractDistance + 3.0) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_95')})
+        return
+    end
+
+    if ApplyCoopStarvation(coop) then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_118')})
         return
     end
 
@@ -2068,8 +2196,7 @@ RegisterNetEvent('rsg-ranch:server:buyChicken', function(coopid)
 end)
 
 -- Ranch staff collects eggs produced by a coop's chickens
-RegisterNetEvent('rsg-ranch:server:collectEggs', function(coopid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:collectEggs', function(src, coopid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -2080,7 +2207,7 @@ RegisterNetEvent('rsg-ranch:server:collectEggs', function(coopid)
 
     if not coopid then return end
 
-    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z, chickens, eggs_stored, last_production FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
+    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z, chickens, eggs_stored, last_production, feed_level, last_feed_update FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
     if not coopRows or #coopRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_101')})
         return
@@ -2096,6 +2223,11 @@ RegisterNetEvent('rsg-ranch:server:collectEggs', function(coopid)
     local coopVec = vector3(coop.pos_x, coop.pos_y, coop.pos_z)
     if #(playerCoords - coopVec) > (Config.ChickenCoopInteractDistance + 3.0) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_103')})
+        return
+    end
+
+    if ApplyCoopStarvation(coop) then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_118')})
         return
     end
 
@@ -2135,8 +2267,7 @@ RegisterNetEvent('rsg-ranch:server:collectEggs', function(coopid)
 end)
 
 -- Ranch staff wants to permanently remove a placed chicken coop
-RegisterNetEvent('rsg-ranch:server:deleteChickenCoop', function(coopid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:deleteChickenCoop', function(src, coopid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -2147,7 +2278,7 @@ RegisterNetEvent('rsg-ranch:server:deleteChickenCoop', function(coopid)
 
     if not coopid then return end
 
-    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
+    local coopRows = MySQL.query.await('SELECT coopid, ranchid, pos_x, pos_y, pos_z, chickens, eggs_stored, last_production, feed_level, last_feed_update FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
     if not coopRows or #coopRows == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_108')})
         return
@@ -2166,9 +2297,36 @@ RegisterNetEvent('rsg-ranch:server:deleteChickenCoop', function(coopid)
         return
     end
 
+    if ApplyCoopStarvation(coop) then coop.chickens, coop.eggs_stored = 0, 0 end
+
+    -- eggs are collected the normal way first, so none are silently destroyed
+    local chickens = coop.chickens or 0
+    local eggs = coop.eggs_stored or 0
+    if chickens > 0 then eggs = RollChickenCoopEggs(coop) end
+    if eggs > 0 then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_313')})
+        return
+    end
+    -- removing a stocked coop sells its chickens, which is a selling action
+    if chickens > 0 and not RanchCan(Player, 'canSell') then return DenyPermission(src) end
+
+    if not exports['rsg-inventory']:AddItem(src, Config.ChickenCoopItem, 1, nil, nil, 'rsg-ranch') then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_312')})
+        return
+    end
+
     MySQL.query.await('DELETE FROM rsg_ranch_chickencoops WHERE coopid = ?', {coopid})
     TriggerClientEvent('rsg-ranch:client:removeChickenCoop', -1, coopid)
-    TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_111')})
+
+    -- capped at 100% so buying and removing can never make money
+    local pct = math.max(0.0, math.min(1.0, tonumber(Config.ChickenRefundPercentage) or 0.5))
+    local refund = math.floor(chickens * (Config.ChickenBuyPrice or 15) * pct)
+    if refund > 0 then
+        Player.Functions.AddMoney('cash', refund, 'rsg-ranch-chicken-refund')
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_314'):format(chickens, refund)})
+    else
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_111')})
+    end
 
     if Config.Debug then
         print('^2[CHICKENCOOP]^7 Player ' .. src .. ' deleted chicken coop ' .. coopid)
@@ -2178,8 +2336,7 @@ end)
 -- Ranch staff feeds a coop using a feed bag, topping up feed_level (and applying any
 -- decay that had built up since it was last checked/fed first - feeding late doesn't
 -- retroactively save chickens that already starved out)
-RegisterNetEvent('rsg-ranch:server:feedChickenCoop', function(coopid)
-    local src = source
+RanchPropEvent('rsg-ranch:server:feedChickenCoop', function(src, coopid)
     local Player = RSGCore.Functions.GetPlayer(src)
 
     if not Player or not isPlayerRanchStaff(Player) then
@@ -2304,6 +2461,8 @@ RegisterNetEvent('rsg-ranch:server:requestAnimalSpawn', function(animalId, anima
         return
     end
     local trustedData = { model = row.model, pos_x = row.pos_x, pos_y = row.pos_y, pos_z = row.pos_z }
+    -- the creator spawns at the stored position, not its own (maybe stale) cache
+    animalData.model, animalData.pos_x, animalData.pos_y, animalData.pos_z = row.model, row.pos_x, row.pos_y, row.pos_z
 
     -- Check if spawn is allowed
     local canSpawn, reason = SpawnController:CanPlayerSpawn(src, animalId)
@@ -2382,9 +2541,36 @@ RegisterNetEvent('rsg-ranch:server:registerAnimalNetworkId', function(animalId, 
     local pending = SpawnController.activeSpawns[animalId]
     if not pending or pending.creator ~= src then return end
 
+    -- one entity can't stand in for two animals
+    for otherId, other in pairs(SpawnController.activeSpawns) do
+        if otherId ~= animalId and other.networkId == networkId then return end
+    end
+
+    -- the entity can take a moment to reach the server
+    local entity = 0
+    for _ = 1, 20 do
+        entity = NetworkGetEntityFromNetworkId(networkId)
+        if entity and entity ~= 0 and DoesEntityExist(entity) then break end
+        Wait(250)
+    end
+
+    -- it must be a ped of the right model, where the animal is stored
+    if not entity or entity == 0 or not DoesEntityExist(entity) or GetEntityType(entity) ~= 1
+        or (GetEntityModel(entity) & 0xFFFFFFFF) ~= (joaat(pending.model) & 0xFFFFFFFF)
+        or #(GetEntityCoords(entity) - vector3(pending.pos_x, pending.pos_y, pending.pos_z)) > 50.0 then
+        if Config.Debug then
+            print('^1[SPAWN CONTROLLER]^7 Rejected network id ' .. networkId .. ' for animal ' .. animalId .. ' from player ' .. src)
+        end
+        return
+    end
+
+    -- may have been cleared or taken over while waiting
+    if SpawnController.activeSpawns[animalId] ~= pending or pending.creator ~= src then return end
+
     -- Update the spawn data with the network ID
     if pending then
         SpawnController.activeSpawns[animalId].networkId = networkId
+        AnimalSaveClock[animalId] = AnimalSaveClock[animalId] or GetGameTimer()
         
         if Config.Debug then
             print('^2[SPAWN CONTROLLER]^7 Registered network ID ' .. networkId .. ' for animal ' .. animalId .. ' from player ' .. src)
@@ -2465,6 +2651,10 @@ end
 
 -- how far an animal with no server-visible entity may "move" in a single save
 local MAX_UNTRACKED_MOVE = 25.0
+-- fastest an animal may "travel" between accepted saves (metres/second) plus slack
+local MAX_ANIMAL_SPEED, MOVE_SLACK = 15.0, 5.0
+-- AnimalSaveClock[animalid] = GetGameTimer() of the last accepted save / spawn
+AnimalSaveClock = {}
 
 ---------------------------------------------
 -- save animal position to database
@@ -2503,9 +2693,17 @@ RegisterNetEvent('rsg-ranch:server:saveAnimalPosition', function(animalid, pos_x
     if entity then
         local c = GetEntityCoords(entity)
         pos_x, pos_y, pos_z, pos_w = c.x, c.y, c.z, GetEntityHeading(entity)
-    elseif #(vector3(pos_x, pos_y, pos_z) - vector3(dbAnimal.pos_x, dbAnimal.pos_y, dbAnimal.pos_z)) > MAX_UNTRACKED_MOVE then
+    end
+
+    -- limit by elapsed time too, so repeated small saves can't walk an animal
+    -- across the map faster than it could actually move
+    local saveKey, now = tostring(animalid), GetGameTimer()
+    local last = AnimalSaveClock[saveKey]
+    local allowed = last and (MOVE_SLACK + MAX_ANIMAL_SPEED * (now - last) / 1000.0)
+    if not entity then allowed = math.min(allowed or MAX_UNTRACKED_MOVE, MAX_UNTRACKED_MOVE) end
+    if allowed and #(vector3(pos_x, pos_y, pos_z) - vector3(dbAnimal.pos_x, dbAnimal.pos_y, dbAnimal.pos_z)) > allowed then
         if Config.Debug then
-            print('^1[DEBUG]^7 Player ' .. src .. ' tried to move untracked animal ' .. animalid .. ' too far in one save')
+            print('^1[DEBUG]^7 Player ' .. src .. ' tried to move animal ' .. animalid .. ' too far, too fast')
         end
         return
     end
@@ -2522,6 +2720,8 @@ RegisterNetEvent('rsg-ranch:server:saveAnimalPosition', function(animalid, pos_x
         end
         return
     end
+
+    AnimalSaveClock[saveKey] = now
 
     -- update the animal's position in the database
     MySQL.update.await('UPDATE rsg_ranch_animals SET pos_x = ?, pos_y = ?, pos_z = ?, pos_w = ? WHERE animalid = ?', {
@@ -2664,7 +2864,7 @@ RegisterNetEvent('rsg-ranch:server:collectProduct', function(animalid)
 
     local playerCoords = GetEntityCoords(GetPlayerPed(src))
 
-    local result = MySQL.query.await('SELECT model, product_ready, ranchid, pos_x, pos_y, pos_z FROM rsg_ranch_animals WHERE animalid = ?', {animalid})
+    local result = MySQL.query.await('SELECT model, product_ready, ranchid, born, pos_x, pos_y, pos_z FROM rsg_ranch_animals WHERE animalid = ?', {animalid})
     if not result or #result == 0 then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_123')})
         return
@@ -2683,7 +2883,8 @@ RegisterNetEvent('rsg-ranch:server:collectProduct', function(animalid)
         return
     end
 
-    if not animal.product_ready or animal.product_ready == 0 then
+    if not animal.product_ready or animal.product_ready == 0
+        or math.floor((os.time() - (animal.born or os.time())) / 86400) < (Config.MinAgeForProduction or 0) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_126')})
         return
     end
@@ -2918,7 +3119,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getAnimalProductionStatus', f
         return 
     end
     
-    MySQL.query('SELECT model, product_ready, health, hunger, thirst, last_production, age, born FROM rsg_ranch_animals WHERE animalid = ?', {animalid}, function(result)
+    MySQL.query('SELECT model, product_ready, health, hunger, thirst, last_production, age, born FROM rsg_ranch_animals WHERE animalid = ? AND ranchid = ?', {animalid, Player.PlayerData.job.name}, function(result)
         if Config.Debug then
             print('^3[PRODUCTION DEBUG]^7 Database query result for animal ' .. animalid .. ': ' .. (result and #result or 'nil/0') .. ' rows')
         end
@@ -3121,7 +3322,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getBreedingStatus', function(
         return 
     end
     
-    MySQL.query('SELECT model, gender, age, pregnant, breeding_ready_time, health, hunger, thirst, born FROM rsg_ranch_animals WHERE animalid = ?', {animalid}, function(result)
+    MySQL.query('SELECT model, gender, age, pregnant, breeding_ready_time, health, hunger, thirst, born FROM rsg_ranch_animals WHERE animalid = ? AND ranchid = ?', {animalid, Player.PlayerData.job.name}, function(result)
         if not result or #result == 0 then
             cb({status = 'error', message = locale('sv_breed_animal_not_found')})
             return
@@ -3231,7 +3432,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getPregnancyProgress', functi
         return 
     end
     
-    MySQL.query('SELECT pregnant, gestation_end_time, born, model FROM rsg_ranch_animals WHERE animalid = ?', {animalid}, function(result)
+    MySQL.query('SELECT pregnant, gestation_end_time, born, model FROM rsg_ranch_animals WHERE animalid = ? AND ranchid = ?', {animalid, Player.PlayerData.job.name}, function(result)
         if not result or #result == 0 then
             cb({isPregnant = false})
             return
@@ -3297,7 +3498,7 @@ end)
 ---------------------------------------------
 RSGCore.Functions.CreateCallback('rsg-ranch:server:getAvailableAnimalsForBreeding', function(src, cb, ranchid, animalid)
     local Player = RSGCore.Functions.GetPlayer(src)
-    if not Player or not ranchid or not animalid or not isPlayerRanchStaff(Player) then 
+    if not Player or not ranchid or not animalid or not isPlayerRanchStaff(Player) or ranchid ~= Player.PlayerData.job.name then 
         cb(false)
         return 
     end
@@ -3417,7 +3618,7 @@ end)
 ---------------------------------------------
 -- get nearby animals for sale
 ---------------------------------------------
-RSGCore.Functions.CreateCallback('rsg-ranch:server:getNearbyAnimalsForSale', function(src, cb, ranchid, salePointCoords)
+RSGCore.Functions.CreateCallback('rsg-ranch:server:getNearbyAnimalsForSale', function(src, cb, ranchid)
     local Player = RSGCore.Functions.GetPlayer(src)
     if not Player or ranchid ~= Player.PlayerData.job.name or not isPlayerRanchStaff(Player) then
         cb({})
@@ -3430,7 +3631,6 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getNearbyAnimalsForSale', fun
         cb({})
         return
     end
-    salePointCoords = salePoint.coords
 
     -- Get all animals from this ranch that are old enough to sell
     local success, result = pcall(function()
@@ -3446,7 +3646,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getNearbyAnimalsForSale', fun
     end
     
     local animals = {}
-    local salePointVec = vector3(salePointCoords.x, salePointCoords.y, salePointCoords.z)
+    local salePointVec = vector3(salePoint.coords.x, salePoint.coords.y, salePoint.coords.z)
     
     for _, animal in ipairs(result) do
         -- Calculate sale price based on age
@@ -3710,6 +3910,7 @@ RegisterNetEvent('rsg-ranch:server:buyAnimal', function(purchaseData)
         return
     end
     BuyAnimalLocks[src] = true
+    local lockedRanch -- herd-limit check and insert run one at a time per ranch
 
     local ok, handlerError = pcall(function()
         local Player = RSGCore.Functions.GetPlayer(src)
@@ -3792,6 +3993,13 @@ RegisterNetEvent('rsg-ranch:server:buyAnimal', function(purchaseData)
             })
             return
         end
+
+        if BuyAnimalLocks[purchaseData.ranchid] then
+            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_152')})
+            return
+        end
+        lockedRanch = purchaseData.ranchid
+        BuyAnimalLocks[lockedRanch] = true
 
         -- Check animal count for the ranch
         local countResult = MySQL.query.await('SELECT COUNT(*) as count FROM rsg_ranch_animals WHERE ranchid = ?', {purchaseData.ranchid})
@@ -3920,6 +4128,7 @@ RegisterNetEvent('rsg-ranch:server:buyAnimal', function(purchaseData)
     end)
 
     BuyAnimalLocks[src] = nil
+    if lockedRanch then BuyAnimalLocks[lockedRanch] = nil end
 
     if not ok then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_168')})
@@ -3932,8 +4141,12 @@ end)
 ---------------------------------------------
 -- ranch purchase system
 ---------------------------------------------
+-- returns nil when unowned, the citizenid to the owner themselves, and `true` to everyone else
 RSGCore.Functions.CreateCallback('rsg-ranch:server:getranchowner', function(source, cb, ranchid)
-    cb(RanchOwners[ranchid])
+    local owner = RanchOwners[ranchid]
+    local Player = RSGCore.Functions.GetPlayer(source)
+    if owner and not (Player and Player.PlayerData.citizenid == owner) then owner = true end
+    cb(owner)
 end)
 
 ---------------------------------------------
@@ -3944,7 +4157,10 @@ end)
 -- Returns refund, percentage (0-1), seconds of cooling-off remaining.
 ---------------------------------------------
 local function GetRanchSellQuote(ranchid, price)
-    local row = MySQL.single.await('SELECT purchased_at FROM rsg_ranch_owners WHERE ranchid = ?', {ranchid})
+    local row = MySQL.single.await('SELECT purchased_at, price_paid FROM rsg_ranch_owners WHERE ranchid = ?', {ranchid})
+    -- refund from what was actually paid; rows without it (bought before 3.8.0,
+    -- admin assigned) fall back to the current config price
+    price = row and tonumber(row.price_paid) or price
     local purchasedAt = row and tonumber(row.purchased_at) or 0
     local graceSeconds = math.floor((Config.RanchSellGracePeriodHours or 24) * 3600)
     local graceLeft = 0
@@ -4072,10 +4288,11 @@ local function HandlePurchaseRanch(src, ranchid)
     end
 
     local success, dbError = pcall(function()
-        return MySQL.insert.await('INSERT INTO rsg_ranch_owners (ranchid, citizenid, purchased_at) VALUES (?, ?, ?)', {
+        return MySQL.insert.await('INSERT INTO rsg_ranch_owners (ranchid, citizenid, purchased_at, price_paid) VALUES (?, ?, ?, ?)', {
             ranchid,
             Player.PlayerData.citizenid,
-            os.time()
+            os.time(),
+            price
         })
     end)
 
@@ -4627,8 +4844,6 @@ CreateThread(function()
             end
             
             -- Check for breeding opportunities in each ranch
-            local breedingPairs = 0
-            
             for ranchid, genderGroups in pairs(ranchAnimals) do
                 local males = genderGroups.males
                 local females = genderGroups.females
@@ -4831,7 +5046,7 @@ end
 -- Consumes up to `amount` uses from a ranch's pool, spending from its troughs in
 -- order and marking each affected trough dirty so the caller can persist the new
 -- counts afterwards. Returns how much was actually consumed (0 if the pool is empty).
-local function ConsumePoolUses(pool, amount, dirtyTroughs)
+local function ConsumePoolUses(pool, amount, dirtyTroughs, spent)
     if not pool or amount <= 0 or pool.totalUses <= 0 then return 0 end
 
     local consumed = 0
@@ -4842,6 +5057,7 @@ local function ConsumePoolUses(pool, amount, dirtyTroughs)
             trough.uses = trough.uses - take
             consumed = consumed + take
             dirtyTroughs[trough.id] = trough.uses
+            spent[trough.id] = (spent[trough.id] or 0) + take
         end
     end
 
@@ -4872,6 +5088,7 @@ function ProcessAnimalFeedWater()
 
             local feedPools, waterPools = BuildRanchTroughPools()
             local dirtyFeedTroughs, dirtyWaterTroughs = {}, {}
+            local spent = {} -- trough ids never clash (separate prefixes)
             local batchUpdates = {}
 
             for _, animal in ipairs(animals) do
@@ -4885,7 +5102,7 @@ function ProcessAnimalFeedWater()
                 local currentHunger = animal.hunger or 100
                 local newHunger
                 local feedPool = feedPools[animal.ranchid]
-                if currentHunger <= Config.FeedTroughHungerThreshold and feedPool and ConsumePoolUses(feedPool, 1, dirtyFeedTroughs) > 0 then
+                if currentHunger <= Config.FeedTroughHungerThreshold and feedPool and ConsumePoolUses(feedPool, 1, dirtyFeedTroughs, spent) > 0 then
                     newHunger = math.min(100, currentHunger + (Config.AutoFeedRestoreAmount or Config.HungerDecayRate))
                 else
                     newHunger = math.max(0, currentHunger - Config.HungerDecayRate)
@@ -4894,7 +5111,7 @@ function ProcessAnimalFeedWater()
                 local currentThirst = animal.thirst or 100
                 local newThirst
                 local waterPool = waterPools[animal.ranchid]
-                if currentThirst <= Config.WaterTroughThirstThreshold and waterPool and ConsumePoolUses(waterPool, 1, dirtyWaterTroughs) > 0 then
+                if currentThirst <= Config.WaterTroughThirstThreshold and waterPool and ConsumePoolUses(waterPool, 1, dirtyWaterTroughs, spent) > 0 then
                     newThirst = math.min(100, currentThirst + (Config.AutoWaterRestoreAmount or Config.ThirstDecayRate))
                 else
                     newThirst = math.max(0, currentThirst - Config.ThirstDecayRate)
@@ -4961,11 +5178,11 @@ function ProcessAnimalFeedWater()
 
             -- Persist the feed/water trough uses consumed by automatic feeding/watering above
             for feedtroughid, newUses in pairs(dirtyFeedTroughs) do
-                MySQL.update('UPDATE rsg_ranch_feedtroughs SET uses = ? WHERE feedtroughid = ?', {newUses, feedtroughid})
+                MySQL.update('UPDATE rsg_ranch_feedtroughs SET uses = GREATEST(CAST(uses AS SIGNED) - ?, 0) WHERE feedtroughid = ?', {spent[feedtroughid] or 0, feedtroughid})
                 TriggerClientEvent('rsg-ranch:client:updateFeedTroughUses', -1, feedtroughid, newUses)
             end
             for watertroughid, newUses in pairs(dirtyWaterTroughs) do
-                MySQL.update('UPDATE rsg_ranch_watertroughs SET uses = ? WHERE watertroughid = ?', {newUses, watertroughid})
+                MySQL.update('UPDATE rsg_ranch_watertroughs SET uses = GREATEST(CAST(uses AS SIGNED) - ?, 0) WHERE watertroughid = ?', {spent[watertroughid] or 0, watertroughid})
                 TriggerClientEvent('rsg-ranch:client:updateWaterTroughUses', -1, watertroughid, newUses)
             end
 
@@ -5061,6 +5278,15 @@ function ProcessAnimalSurvival()
                         local success, breedingError = pcall(function()
                         -- Determine number of offspring
                         local offspringCount = math.random(breedingConfig.offspringCount.min, breedingConfig.offspringCount.max)
+
+                        -- herd limit: with no room the mother stays pregnant and a later
+                        -- cycle tries again; with some room the litter is trimmed to fit
+                        if Config.MaxRanchAnimals then
+                            local herd = MySQL.scalar.await('SELECT COUNT(*) FROM rsg_ranch_animals WHERE ranchid = ?', {animal.ranchid}) or 0
+                            local room = Config.MaxRanchAnimals - herd
+                            if room <= 0 then return end
+                            offspringCount = math.min(offspringCount, room)
+                        end
                         
                         -- Spawn offspring near the mother
                         for i = 1, offspringCount do
@@ -5103,8 +5329,8 @@ function ProcessAnimalSurvival()
                             local randomX = animal.pos_x + math.random(-spawnVariation, spawnVariation)
                             local randomY = animal.pos_y + math.random(-spawnVariation, spawnVariation)
                             
-                            -- Insert offspring into database with error handling (non-blocking)
-                            MySQL.insert('INSERT INTO rsg_ranch_animals (ranchid, animalid, model, pos_x, pos_y, pos_z, pos_w, health, hunger, thirst, scale, age, born, gender, pregnant, breeding_ready_time, mother_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', {
+                            -- awaited, so the next mother's herd count includes this one
+                            local insertResult = MySQL.insert.await('INSERT INTO rsg_ranch_animals (ranchid, animalid, model, pos_x, pos_y, pos_z, pos_w, health, hunger, thirst, scale, age, born, gender, pregnant, breeding_ready_time, mother_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', {
                                 animal.ranchid,
                                 offspringId,
                                 offspringModel,
@@ -5122,26 +5348,15 @@ function ProcessAnimalSurvival()
                                 0,   -- not pregnant
                                 0,   -- can breed when old enough
                                 animal.animalid -- mother_id
-                            }, function(insertResult)
-                                -- insertResult can be a table with insertId or a number
-                                local success = false
-                                if type(insertResult) == 'table' then
-                                    success = insertResult.insertId ~= nil or insertResult.affectedRows > 0
-                                elseif type(insertResult) == 'number' then
-                                    success = insertResult > 0
-                                end
-                                
-                                if not success then
-                                    if Config.Debug then
-                                        print('^1[BREEDING ERROR]^7 Failed to insert offspring ' .. offspringId .. ' for mother ' .. animal.animalid)
-                                    end
-                                else
-                                    if Config.Debug then
-                                        print('^2[BREEDING SUCCESS]^7 Successfully inserted offspring ' .. offspringId .. ' (' .. offspringModel .. ', ' .. offspringGender .. ') for mother ' .. animal.animalid)
-                                    end
+                            })
 
+                            if Config.Debug then
+                                if insertResult then
+                                    print('^2[BREEDING SUCCESS]^7 Successfully inserted offspring ' .. offspringId .. ' (' .. offspringModel .. ', ' .. offspringGender .. ') for mother ' .. animal.animalid)
+                                else
+                                    print('^1[BREEDING ERROR]^7 Failed to insert offspring ' .. offspringId .. ' for mother ' .. animal.animalid)
                                 end
-                            end)
+                            end
                             
                             ::skipOffspring::
                         end
@@ -5566,52 +5781,16 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getStaffList', function(sourc
         return
     end
     
-    -- Get all players with this job
     local employees = {}
-    local players = RSGCore.Functions.GetPlayers()
-    
-    for _, playerId in ipairs(players) do
-        local targetPlayer = RSGCore.Functions.GetPlayer(playerId)
-        if targetPlayer and targetPlayer.PlayerData.job.name == ranchid then
-            table.insert(employees, {
-                citizenid = targetPlayer.PlayerData.citizenid,
-                name = targetPlayer.PlayerData.charinfo.firstname .. ' ' .. targetPlayer.PlayerData.charinfo.lastname,
-                grade = targetPlayer.PlayerData.job.grade.level,
-                grade_label = targetPlayer.PlayerData.job.grade.name,
-                is_online = true
-            })
-        end
+    for _, member in pairs(RanchStaff.All(ranchid)) do
+        member.source = nil
+        employees[#employees + 1] = member
     end
-    
-    -- Also get offline employees from database
-    MySQL.query('SELECT citizenid, charinfo, job FROM players WHERE JSON_UNQUOTE(JSON_EXTRACT(job, "$.name")) = ?', {ranchid}, function(result)
-        if result then
-            for _, row in ipairs(result) do
-                local alreadyAdded = false
-                for _, emp in ipairs(employees) do
-                    if emp.citizenid == row.citizenid then
-                        alreadyAdded = true
-                        break
-                    end
-                end
-                
-                if not alreadyAdded then
-                    local charinfo = json.decode(row.charinfo)
-                    local job = json.decode(row.job)
-                    
-                    table.insert(employees, {
-                        citizenid = row.citizenid,
-                        name = charinfo.firstname .. ' ' .. charinfo.lastname,
-                        grade = job.grade.level,
-                        grade_label = job.grade.name,
-                        is_online = false
-                    })
-                end
-            end
-        end
-        
-        cb({employees = employees})
+    table.sort(employees, function(a, b)
+        if a.grade ~= b.grade then return a.grade > b.grade end
+        return a.name < b.name
     end)
+    cb({employees = employees})
 end)
 
 -- Get nearby players
@@ -5672,8 +5851,8 @@ RegisterNetEvent('rsg-ranch:server:hireEmployee', function(ranchid, targetId, gr
     end
     if not IsNearRanch(src, ranchid) then return NotifyNotNearRanch(src) end
 
-    -- Check if target player is already employed at this ranch
-    if Target.PlayerData.job.name == ranchid then
+    -- Check if target player is already employed at this ranch (active or held job)
+    if RanchStaff.Get(ranchid, Target.PlayerData.citizenid) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_212')})
         if Config.Debug then
             print('^3[STAFF MANAGEMENT]^7 Attempted to hire ' .. Target.PlayerData.charinfo.firstname .. ' who is already employed at ' .. ranchid)
@@ -5681,11 +5860,10 @@ RegisterNetEvent('rsg-ranch:server:hireEmployee', function(ranchid, targetId, gr
         return
     end
 
-	local staffCount = exports['rsg-ranch']:getStaffCount(ranchid)
-	if staffCount >= Config.StaffManagement.MaxEmployeesPerRanch then
+    if exports['rsg-ranch']:getStaffCount(ranchid) >= Config.StaffManagement.MaxEmployeesPerRanch then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_214')})
         return
-	end
+    end
 
 	-- Validate hire grade: must be a real grade defined for this job, and the hiring
 	-- manager can never hire someone at or above their own grade (prevents a Manager
@@ -5708,7 +5886,7 @@ RegisterNetEvent('rsg-ranch:server:hireEmployee', function(ranchid, targetId, gr
         return
     end
     Target = RSGCore.Functions.GetPlayer(targetId)
-    if not Target or Target.PlayerData.job.name == ranchid then return end
+    if not Target or RanchStaff.Get(ranchid, Target.PlayerData.citizenid) then return end
     if exports['rsg-ranch']:getStaffCount(ranchid) >= Config.StaffManagement.MaxEmployeesPerRanch then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_214')})
         return
@@ -5757,51 +5935,20 @@ RegisterNetEvent('rsg-ranch:server:fireEmployee', function(ranchid, targetCitize
     end
     local isOwner = RanchOwners[ranchid] == Player.PlayerData.citizenid
     
-    -- Get target player
-    local Target = RSGCore.Functions.GetPlayerByCitizenId(targetCitizenid)
-    
-    if Target then
-        -- Verify the target is actually employed at this ranch
-        if Target.PlayerData.job.name ~= ranchid then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_220')})
-            return
-        end
-        if not isOwner and Target.PlayerData.job.grade.level >= Player.PlayerData.job.grade.level then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_239')})
-            return
-        end
-        
-        -- Player is online
-        Target.Functions.SetJob('unemployed', 0)
-		-- update multijob
-        MultijobRemoveJob(targetCitizenid, ranchid)
-        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_228')})
-        TriggerClientEvent('RSGCore:Client:Notify', Target.PlayerData.source, {type = 'error', description = locale('sv_server_description_223'):format((GetRanchLocationData(ranchid) or {}).name or ranchid)})
-    else
-        -- Player is offline, verify they work at this ranch first
-        local checkResult = MySQL.query.await('SELECT job FROM players WHERE citizenid = ?', {targetCitizenid})
-        if checkResult and #checkResult > 0 then
-            local jobData = json.decode(checkResult[1].job) or {}
-            if jobData.name ~= ranchid then
-                TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_224')})
-                return
-            end
-            local offlineGrade = jobData.grade and jobData.grade.level or 0
-            if not isOwner and offlineGrade >= Player.PlayerData.job.grade.level then
-                TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_239')})
-                return
-            end
-        else
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_225')})
-            return
-        end
-        
-        -- update database
-        MySQL.update('UPDATE players SET job = JSON_SET(JSON_SET(job, "$.name", "unemployed"), "$.grade", JSON_OBJECT("level", 0, "name", "Unemployed")) WHERE citizenid = ?', {targetCitizenid})
-		-- update multijob
-        MultijobRemoveJob(targetCitizenid, ranchid)
-        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_228')})
+    local member = RanchStaff.Get(ranchid, targetCitizenid)
+    if not member then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_220')})
+        return
+    end
+    if not isOwner and member.grade >= Player.PlayerData.job.grade.level then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_239')})
+        return
+    end
 
+    RanchStaff.Remove(ranchid, targetCitizenid)
+    TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_228')})
+    if member.source then
+        TriggerClientEvent('RSGCore:Client:Notify', member.source, {type = 'error', description = locale('sv_server_description_223'):format((GetRanchLocationData(ranchid) or {}).name or ranchid)})
     end
 
     if Config.Debug then
@@ -5821,40 +5968,34 @@ RegisterNetEvent('rsg-ranch:server:promoteEmployee', function(ranchid, targetCit
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_229')})
         return
     end
+    if type(targetCitizenid) ~= 'string' then return end
     if not IsNearRanch(src, ranchid) then return NotifyNotNearRanch(src) end
-    
-    local Target = RSGCore.Functions.GetPlayerByCitizenId(targetCitizenid)
-    
-    if Target then
-        -- Verify the target is actually employed at this ranch
-        if Target.PlayerData.job.name ~= ranchid then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_230')})
-            return
-        end
-        
-        local currentGrade = Target.PlayerData.job.grade.level
-        local maxGrade = Config.RanchBossGrade -- ranch jobs only define grades 0-2 (see installation/shared_jobs.lua, stored in the database)
-        
-        -- Prevent promoting to same or higher grade than manager
-        if currentGrade + 1 >= Player.PlayerData.job.grade.level and Player.PlayerData.job.grade.level < maxGrade then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_231')})
-            return
-        end
-        
-        if currentGrade >= maxGrade then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_232')})
-            return
-        end
-        
-        Target.Functions.SetJob(ranchid, currentGrade + 1)
-        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_233')})
-        TriggerClientEvent('RSGCore:Client:Notify', Target.PlayerData.source, {type = 'success', description = locale('sv_server_description_234')})
-        
-        if Config.Debug then
-            print('^2[STAFF MANAGEMENT]^7 ' .. Player.PlayerData.charinfo.firstname .. ' promoted ' .. Target.PlayerData.charinfo.firstname .. ' to grade ' .. (currentGrade + 1))
-        end
-    else
+
+    local member = RanchStaff.Get(ranchid, targetCitizenid)
+    if not member then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_230')})
+        return
+    end
+
+    local managerGrade = Player.PlayerData.job.grade.level
+    local maxGrade = Config.RanchBossGrade
+    if member.grade >= maxGrade then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_232')})
+        return
+    end
+    -- below boss grade you can only promote people to a grade under your own
+    if managerGrade < maxGrade and member.grade + 1 >= managerGrade then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_231')})
+        return
+    end
+
+    if not RanchStaff.SetGrade(ranchid, targetCitizenid, member.grade + 1) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_235')})
+        return
+    end
+    TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_233')})
+    if member.source then
+        TriggerClientEvent('RSGCore:Client:Notify', member.source, {type = 'success', description = locale('sv_server_description_234')})
     end
 end)
 
@@ -5880,39 +6021,32 @@ RegisterNetEvent('rsg-ranch:server:demoteEmployee', function(ranchid, targetCiti
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_cannot_target_owner')})
         return
     end
+    if type(targetCitizenid) ~= 'string' then return end
     if not IsNearRanch(src, ranchid) then return NotifyNotNearRanch(src) end
-    
-    local Target = RSGCore.Functions.GetPlayerByCitizenId(targetCitizenid)
-    
-    if Target then
-        -- Verify the target is actually employed at this ranch
-        if Target.PlayerData.job.name ~= ranchid then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_238')})
-            return
-        end
-        
-        local currentGrade = Target.PlayerData.job.grade.level
-        
-        -- Prevent demoting someone at same or higher rank (unless you're boss)
-        if currentGrade >= Player.PlayerData.job.grade.level and Player.PlayerData.job.grade.level < Config.RanchBossGrade then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_239')})
-            return
-        end
-        
-        if currentGrade <= 0 then
-            TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_240')})
-            return
-        end
-        
-        Target.Functions.SetJob(ranchid, currentGrade - 1)
-        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_241')})
-        TriggerClientEvent('RSGCore:Client:Notify', Target.PlayerData.source, {type = 'inform', description = locale('sv_server_description_242')})
-        
-        if Config.Debug then
-            print('^3[STAFF MANAGEMENT]^7 ' .. Player.PlayerData.charinfo.firstname .. ' demoted ' .. Target.PlayerData.charinfo.firstname .. ' to grade ' .. (currentGrade - 1))
-        end
-    else
+
+    local member = RanchStaff.Get(ranchid, targetCitizenid)
+    if not member then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_238')})
+        return
+    end
+
+    -- Prevent demoting someone at same or higher rank (unless you're boss)
+    if member.grade >= Player.PlayerData.job.grade.level and Player.PlayerData.job.grade.level < Config.RanchBossGrade then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_239')})
+        return
+    end
+    if member.grade <= 0 then
+        TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_240')})
+        return
+    end
+
+    if not RanchStaff.SetGrade(ranchid, targetCitizenid, member.grade - 1) then
         TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'error', description = locale('sv_server_description_243')})
+        return
+    end
+    TriggerClientEvent('RSGCore:Client:Notify', src, {type = 'success', description = locale('sv_server_description_241')})
+    if member.source then
+        TriggerClientEvent('RSGCore:Client:Notify', member.source, {type = 'inform', description = locale('sv_server_description_242')})
     end
 end)
 
@@ -5999,7 +6133,7 @@ RSGCore.Functions.CreateCallback('rsg-ranch:server:getRanchMarket', function(src
             health = row.health or 100,
             salePrice = salePrice,
             canSell = age >= Config.MinAgeToSell,
-            canSlaughter = not MarketSpecies[row.model].noSlaughter,
+            canSlaughter = true,
             directSalePct = direct and math.floor(math.max(0.0, math.min(1.0, tonumber(Config.DirectSalePercentage) or 0.8)) * 100 + 0.5) or nil,
         }
     end
@@ -6035,10 +6169,6 @@ local function ValidateMarketAnimal(src, animalid, tooYoungKey)
             print(('^1[RANCH MARKET EXPLOIT?]^7 Player %s (%s) targeted animal %s of ranch %s'):format(src, ranchid, animalid, tostring(animal.ranchid)))
         end
         return NotifyError(src, MarketMsg(249))
-    end
-
-    if tooYoungKey == 'tooYoungSlaughter' and species.noSlaughter then
-        return NotifyError(src, MarketMsg(248))
     end
 
     animal.ageDays = AnimalAgeDays(animal)

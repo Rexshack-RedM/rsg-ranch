@@ -1,21 +1,15 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 local RSGCore = exports['rsg-core']:GetCoreObject()
 local salePointNPCs = {} -- Track spawned sale point NPCs
-local salePointBlips = {} -- Track spawned sale point blips
 
----------------------------------------------
--- sale point blips
----------------------------------------------
-CreateThread(function()
-    for i, salePointData in pairs(Config.SalePointLocations) do
-        if salePointData.showblip == true then
-            local SaleBlip = Citizen.InvokeNative(0x5A039BB0BCA604B6, joaat(salePointData.blipsprite), salePointData.coords.x, salePointData.coords.y, salePointData.coords.z)
-            SetBlipSprite(SaleBlip, joaat(salePointData.blipsprite), true)
-            SetBlipScale(SaleBlip, salePointData.blipscale)
-            Citizen.InvokeNative(0x9CB1A1623062F402, SaleBlip, salePointData.blipname)
-            salePointBlips[i] = SaleBlip -- Track the blip for cleanup
-        end
-    end
-end)
+local function HealthStatus(health)
+    if health >= 80 then return '🟢 ' .. locale('cl_health_excellent') end
+    if health >= 50 then return '🟡 ' .. locale('cl_health_good') end
+    return '🔴 ' .. locale('cl_health_poor')
+end
 
 ---------------------------------------------
 -- sale point npcs
@@ -293,15 +287,7 @@ RegisterNetEvent('rsg-ranch:client:openSaleMenu', function(salePointData)
         for _, animal in ipairs(animalsToShow) do
             local animalName = GetAnimalDisplayName(animal.model)
             
-            -- Health status indicator
-            local healthStatus = ''
-            if animal.health >= 80 then
-                healthStatus = '🟢 Healthy'
-            elseif animal.health >= 50 then
-                healthStatus = '🟡 Fair'
-            else
-                healthStatus = '🔴 Poor'
-            end
+            local healthStatus = HealthStatus(animal.health)
             
             local description = locale('cl_salepoint_description_35'):format(animal.age, healthStatus, animal.salePrice)
             if Config.RequireAnimalPresent and animal.distance then
@@ -328,14 +314,7 @@ RegisterNetEvent('rsg-ranch:client:openSaleMenu', function(salePointData)
             for _, animal in ipairs(distantAnimals) do
                 local animalName = GetAnimalDisplayName(animal.model)
                 
-                local healthStatus = ''
-                if animal.health >= 80 then
-                    healthStatus = '🟢 Healthy'
-                elseif animal.health >= 50 then
-                    healthStatus = '🟡 Fair'
-                else
-                    healthStatus = '🔴 Poor'
-                end
+                local healthStatus = HealthStatus(animal.health)
                 
                 table.insert(options, {
                     title = locale('cl_salepoint_title_39'):format(animalName, animal.ageCategory),
@@ -352,22 +331,8 @@ RegisterNetEvent('rsg-ranch:client:openSaleMenu', function(salePointData)
         })
         Menu.showContext('sale_point_menu')
         
-    end, playerjob, salePointData.coords)
+    end, playerjob)
 end)
-
----------------------------------------------
--- helper function to get animal display names
----------------------------------------------
-function GetAnimalDisplayName(model)
-    local displayNames = {
-        ['a_c_bull_01'] = 'sv_animal_bull',
-        ['a_c_cow'] = 'sv_animal_cow',
-        ['a_c_pig_01'] = 'sv_animal_pig',
-        ['a_c_sheep_01'] = 'sv_animal_sheep'
-    }
-    return locale(displayNames[model] or 'sv_animal_generic')
-end
-
 ---------------------------------------------
 -- cleanup on resource stop
 ---------------------------------------------
@@ -381,13 +346,5 @@ AddEventHandler('onResourceStop', function(resourceName)
             DeletePed(npc)
         end
         salePointNPCs[i] = nil
-    end
-    
-    -- Clean up sale point blips
-    for i, blip in pairs(salePointBlips) do
-        if DoesBlipExist(blip) then
-            RemoveBlip(blip)
-        end
-        salePointBlips[i] = nil
     end
 end)

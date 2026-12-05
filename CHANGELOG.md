@@ -2,7 +2,44 @@
 
 All notable changes to rsg-ranch. Newest first.
 
-## 3.7.2
+## 3.8.0
+
+2026-12-05
+
+### Changed
+- **New dependency: rsg-gizmo.** Feed troughs, water troughs and chicken coops are placed and moved with the framework gizmo; the old camera placer and its locale keys are gone. `StartPropPlacement` / `IsPropPlacementActive` still work.
+- Ranch menus keep push-to-talk working (`Config.AllowPushToTalkWhileOpen`, `Config.PushToTalkControls`).
+- `getNearbyAnimalsForSale` no longer takes sale point coordinates.
+- `getranchowner` returns the citizen ID only to the owner; everyone else gets `true` for an owned ranch.
+- Up to 100 animals can be spawned per player (was 10).
+- GPL-3.0-or-later licence line and source headers.
+
+### Added
+- Removing a trough returns the item with its remaining uses. Removing a coop returns the item and sells its chickens at `Config.ChickenRefundPercentage` (needs sell permission; collect eggs first).
+- `rsg_ranch_owners.price_paid` column, added automatically (manual installs: see the line in `installation/rsg-ranch.sql`). Ranch sales refund from the price paid.
+
+### Fixed
+- Births no longer exceed `Config.MaxRanchAnimals`; a full ranch delays the birth.
+- Two players using one trough or coop at once could both lose an item.
+- Automatic feeding no longer overwrites a refill made while it was running.
+- Herding control loop stopped as soon as it started. It now runs, requests network control and re-tasks only when needed; it only picks up your own ranch's animals; the menu counts are correct.
+- Animal cleanup could delete wild or other resources' livestock. It now only removes peds this script spawned, and only from `/cleanupranchanimals`.
+- Fire, promote, demote, staff list, staff limit and ranch sale/reset now include staff who are on another job (rsg-core multijob).
+- Spawn system started twice; wandering ran on every client; duplicate target options.
+- Duplicate buy/sale point blips and duplicate props when two spawns overlapped.
+- Starved chicken coops could still give eggs or take new chickens; the egg catch-up loop is bounded.
+
+### Security
+- Moving a trough requires being near its current position.
+- Animal position saves are speed limited, and network ID registration checks the entity's model, position and uniqueness.
+- Placing props passes `rsg-gizmo:IsPlacementValid` on the server.
+- Two staff buying at once can no longer exceed `Config.MaxRanchAnimals`.
+- Animal status callbacks only answer for your own ranch's animals.
+- Collecting produce enforces `Config.MinAgeForProduction`.
+
+### Removed
+- Unused code, duplicate helpers and debug logging.
+
 
 ### Fixed
 - Automatic database setup no longer reads `installation/rsg-ranch.sql` while running, so a missing or empty file no longer stops it. The definitions are now in `server/database.lua`; the `.sql` file is for manual installs only. No schema changes.

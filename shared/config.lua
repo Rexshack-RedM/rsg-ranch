@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 Config = {}
 -- build the database tables automatically on start (set false and import the SQL file for a manual install)
 Config.AutoDatabase = true
@@ -6,6 +10,12 @@ Config.AutoDatabase = true
 -- debug settings
 ---------------------------------
 Config.Debug = false
+
+-- While a ranch menu is open, block game controls but still allow push-to-talk.
+Config.AllowPushToTalkWhileOpen = true
+Config.PushToTalkControls = {
+    0x4BC9DABB, -- INPUT_PUSH_TO_TALK
+}
 
 ---------------------------------
 -- animal id settings
@@ -172,6 +182,7 @@ Config.ChickenModel = `A_C_Chicken_01` -- ped model spawned for each chicken own
 Config.ChickenCoopPlaceDistance = 2.5 -- distance in front of the player where a chicken coop is placed
 Config.ChickenCoopInteractDistance = 2.5 -- distance a player must be within to interact with a chicken coop
 Config.ChickenBuyPrice = 15 -- cash cost to buy a single chicken for a coop
+Config.ChickenRefundPercentage = 0.5 -- share of ChickenBuyPrice paid back per chicken when a coop is removed (0.0 - 1.0)
 Config.MaxChickensPerCoop = 20 -- maximum number of chickens a single coop can hold
 Config.ChickenWanderRadius = 10.0 -- maximum distance chicken peds will wander from their coop
 Config.ChickenWanderCheckInterval = 4000 -- ms between wander decisions per chicken

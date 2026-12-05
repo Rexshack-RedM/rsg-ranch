@@ -1,9 +1,14 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 fx_version 'cerulean'
 rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aware my resources *will* become incompatible once RedM ships.'
 game 'rdr3'
 
 description 'rsg-ranch'
-version '3.7.2'
+version '3.8.0'
+license 'GPL-3.0-or-later'
 
 shared_scripts {
     '@rsg-core/shared/locale.lua',
@@ -33,6 +38,7 @@ dependencies {
     'rsg-inventory',
     'rsg-target',
     'rsg-wellpump',
+    'rsg-gizmo',
     'rsg-society',
     'oxmysql',
 }

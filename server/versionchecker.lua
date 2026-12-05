@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 -----------------------------------------------------------------------
 -- Improved Version Checker for Rexshack-RedM Resources
 ----------------------------------------------------------------------- 

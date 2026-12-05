@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 ---------------------------------------------
 -- NUI menu layer: context menus and alert dialogs,
 -- rendered in this resource's own NUI so they match the ranch UI.
@@ -56,6 +60,39 @@ local function serialize(def)
     return out
 end
 
+---------------------------------------------
+-- NUI focus (shared by the menus, ranch UI and admin panel)
+-- Game input is kept so push-to-talk works; everything else is blocked.
+---------------------------------------------
+local uiFocus = false
+
+function SetRanchNuiFocus(enable)
+    uiFocus = enable
+    if enable then
+        SetNuiFocus(true, true)
+        if Config.AllowPushToTalkWhileOpen then SetNuiFocusKeepInput(true) end
+    else
+        SetNuiFocusKeepInput(false)
+        SetNuiFocus(false, false)
+    end
+end
+
+CreateThread(function()
+    while true do
+        if uiFocus and Config.AllowPushToTalkWhileOpen then
+            Wait(0)
+            for group = 0, 2 do
+                DisableAllControlActions(group)
+                for _, control in ipairs(Config.PushToTalkControls or {}) do
+                    EnableControlAction(group, control, true)
+                end
+            end
+        else
+            Wait(250)
+        end
+    end
+end)
+
 function Menu.registerContext(def)
     if def.id then
         def.options = toList(def.options)
@@ -73,7 +110,7 @@ function Menu.showContext(id)
         return
     end
     openId = id
-    SetNuiFocus(true, true)
+    SetRanchNuiFocus(true)
     SendNUIMessage({
         action = 'menu:open',
         menu = { id = id, title = def.title and tostring(def.title) or '', back = def.menu ~= nil, canClose = def.canClose ~= false, options = serialize(def) },
@@ -83,7 +120,7 @@ end
 local function closeMenu(runExit)
     local def = openId and contexts[openId]
     openId = nil
-    SetNuiFocus(false, false)
+    SetRanchNuiFocus(false)
     SendNUIMessage({ action = 'menu:close' })
     if runExit and def and def.onExit then def.onExit() end
 end
@@ -133,7 +170,7 @@ function Menu.alertDialog(opts)
     if alertPromise then return 'cancel' end
     if openId then closeMenu(false) end
     alertPromise = promise.new()
-    SetNuiFocus(true, true)
+    SetRanchNuiFocus(true)
     SendNUIMessage({
         action = 'alert:open',
         alert = {
@@ -153,17 +190,17 @@ end
 function Menu.closeAlert()
     if not alertPromise then return end
     SendNUIMessage({ action = 'alert:close' })
-    SetNuiFocus(false, false)
+    SetRanchNuiFocus(false)
     alertPromise:resolve('cancel')
 end
 
 RegisterNUICallback('alert:result', function(data, cb)
     cb('ok')
-    SetNuiFocus(false, false)
+    SetRanchNuiFocus(false)
     if alertPromise then alertPromise:resolve(data.result == 'confirm' and 'confirm' or 'cancel') end
 end)
 
 AddEventHandler('onResourceStop', function(res)
     if res ~= GetCurrentResourceName() then return end
-    if openId or alertPromise then SetNuiFocus(false, false) end
+    if openId or alertPromise then SetRanchNuiFocus(false) end
 end)

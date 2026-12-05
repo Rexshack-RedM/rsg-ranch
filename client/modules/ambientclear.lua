@@ -1,3 +1,7 @@
+-- Copyright (C) 2026 RexShackGaming
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- Free software under the GNU GPL v3 or later, WITHOUT ANY WARRANTY. See LICENSE.
+
 ---------------------------------------------
 -- Clears the game's ambient NPCs and animals (scenario/population peds) from each ranch.
 -- 1) a scenario blocking area stops new scenario peds (ranch hands, livestock, etc.) spawning
