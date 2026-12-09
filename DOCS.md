@@ -639,7 +639,7 @@ end, 'admin')
 `Config.Skills = { Enabled, Skill, SellXP, SellBonus }`. The global table `RanchSkills` (top of `server/server.lua`, a table because the file is close to Lua's local-variable limit) has `Active()`, `Price(src, price)` and `SoldXP(src, count)`. `Price` multiplies the server-computed price by `1 + GetPerk(src, 'ranching', 'sell_bonus') / 100`, rounded to the cent, before the money is paid and shown. `SoldXP` calls `AddXP(src, 'ranching', SellXP * count, 'ranch animal sale')`. The `extra_yield` perk is not applied by this script. Skipped when rsg-skills is not started.
 
 ## 11. Localisation
-`en`, `de`, `el`, `es`, `fr`, `ja`, `nl`, `pl`, `pt-br`, `ro`, `ru`. Set with `setr rsg:locale de`. The NUI uses the same files.
+`en`, `de`, `el`, `es`, `fr`, `ja`, `nl`, `pl`, `pt-br`, `ro`, `ru`, `zh-cn`, `zh-tw`. Set with `setr rsg:locale de`. The NUI uses the same files.
 
 ## 12. Server owner how-tos
 - **Add a ranch:** `/ranchadmin` then **+ New Ranch**, or add to `Config.RanchLocations` with a matching job.

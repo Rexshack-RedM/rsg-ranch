@@ -112,7 +112,7 @@ Also required since 3.8.0: **rsg-gizmo** (prop placement).
 
 6. **Language** (optional). Set your language in `server.cfg`:
    ```cfg
-   setr rsg:locale "en"   # en, de, el, es, fr, ja, nl, pl, pt-br, ro, ru
+   setr rsg:locale "en"   # en, de, el, es, fr, ja, nl, pl, pt-br, ro, ru, zh-cn, zh-tw
    ```
 
 7. Restart the server.
